@@ -166,9 +166,9 @@ fn testDuplicateCollisionAttack() void {
     for (1024..n) |i| data[i] = data[1022 + (i & 1)];
     @memcpy(orig, data);
     const ds = Dups.DupScratch{
-        .keys_table = &ws.scratch.dup.keys_table,
-        .counts_table = &ws.scratch.dup.counts_table,
-        .occupied_slots = &ws.scratch.dup.occupied_slots,
+        .keys_table = &ws.body.general.scratch.dup.keys_table,
+        .counts_table = &ws.body.general.scratch.dup.counts_table,
+        .occupied_slots = &ws.body.general.scratch.dup.occupied_slots,
     };
     const did_sort = Dups.tryLowCardinalitySort(4096, 1024, data, ds);
     assert(!did_sort); // Probe budget MUST abort cleanly!
@@ -255,7 +255,7 @@ fn testStackPressureSamplersAndRuns() void {
         ck[idx + 1] = t;
     }
     @memcpy(&ck_orig, &ck);
-    _ = Runs.tryNearlySorted(&ck, &ws.scratch.full);
+    _ = Runs.tryNearlySorted(&ck, &ws.body.general.scratch.full);
     // Verify exact multiset preserved even on bailout, then full sort succeeds
     checkExact(u64, &ck_orig, blk: {
         S.sortWithWorkspace(&ck, ws);

@@ -37,7 +37,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
         pub const params = P;
         pub const layout_tag: u8 = if (@sizeOf(T) == 8) 1 else 2;
 
-        pub const WorkItem = struct {
+        pub const WorkItem = extern struct {
             start: usize,
             len: usize,
             lo: T,
@@ -77,10 +77,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             assert(P.leaf_items_cap >= P.leaf_keys_max);
         }
 
-        /// Fixed-size compact workspace (<= 896 KiB) with hot metadata placed FIRST so small
-        /// sorts touch minimal OS pages on Linux/macOS cold starts.
-        pub const Workspace = struct {
-            canary_head: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
+        pub const GeneralState = extern struct {
             placement_bitmap: [P.placement_bitmap_words]u64 align(P.cache_line_bytes) = undefined,
             bucket_counts: [P.total_buckets_max]usize align(P.cache_line_bytes) = undefined,
             bucket_starts: [P.total_buckets_max + 1]usize align(P.cache_line_bytes) = undefined,
@@ -94,20 +91,42 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             cdf_lut: [Scatter.cdf_segments]Scatter.CdfSeg align(P.cache_line_bytes) = undefined,
             canary_mid: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
             scratch: ScratchMem align(P.cache_line_bytes) = undefined,
+        };
+
+        pub const WorkspaceBody = extern union {
+            general: GeneralState,
+            run_merge: [P.run_merge_keys]T,
+        };
+
+        /// Fixed-size compact workspace (<= 896 KiB) with hot metadata placed FIRST so small
+        /// sorts touch minimal OS pages, and a phase-exclusive 832 KiB `run_merge` overlay.
+        pub const Workspace = extern struct {
+            canary_head: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
+            body: WorkspaceBody align(P.cache_line_bytes) = .{ .general = .{} },
             canary_tail: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
 
             pub fn initCanaries(self: *Workspace) void {
                 @memset(&self.canary_head, P.canary_magic_u64);
-                @memset(&self.canary_mid, P.canary_magic_u64);
+                @memset(&self.body.general.canary_mid, P.canary_magic_u64);
                 @memset(&self.canary_tail, P.canary_magic_u64);
                 assert(self.canary_head[0] == P.canary_magic_u64);
                 assert(self.canary_tail[0] == P.canary_magic_u64);
             }
 
-            pub fn assertCanariesIntact(self: *const Workspace) void {
+            pub fn restoreMidCanary(self: *Workspace) void {
+                @memset(&self.body.general.canary_mid, P.canary_magic_u64);
+                assert(self.canary_head[0] == P.canary_magic_u64);
+                assert(self.canary_tail[0] == P.canary_magic_u64);
+            }
+
+            pub fn assertOuterCanariesIntact(self: *const Workspace) void {
                 for (self.canary_head) |w| assert(w == P.canary_magic_u64);
-                for (self.canary_mid) |w| assert(w == P.canary_magic_u64);
                 for (self.canary_tail) |w| assert(w == P.canary_magic_u64);
+            }
+
+            pub fn assertCanariesIntact(self: *const Workspace) void {
+                self.assertOuterCanariesIntact();
+                for (self.body.general.canary_mid) |w| assert(w == P.canary_magic_u64);
             }
         };
 
@@ -135,11 +154,13 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 ws.assertCanariesIntact();
                 return;
             }
-            if (Runs.tryNaturalRuns(active, &ws.scratch.full, ws, sortSubrangeEntry)) {
+            if (Runs.tryNaturalRuns(active, &ws.body.run_merge, ws, sortSubrangeEntry)) {
+                ws.assertOuterCanariesIntact();
+                ws.restoreMidCanary();
                 ws.assertCanariesIntact();
                 return;
             }
-            if (active.len >= 128 and Runs.tryNearlySortedSplit(active, &ws.scratch.full, ws, sortSubrangeEntry)) {
+            if (active.len >= 128 and Runs.tryNearlySortedSplit(active, &ws.body.general.scratch.full, ws, sortSubrangeEntry)) {
                 ws.assertCanariesIntact();
                 return;
             }
@@ -253,7 +274,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             const span = Ops.distance(hi, lo);
             if (span < 65_536 and span < slice.len) {
                 const bins: usize = @intCast(span + 1);
-                const counts = ws.scratch.wide_counts[0..bins];
+                const counts = ws.body.general.scratch.wide_counts[0..bins];
                 @memset(counts, 0);
                 countWide4xNoAlias(slice.ptr, slice.len, lo, counts.ptr);
                 emitDenseCounts(u64, slice, lo, counts);
@@ -261,7 +282,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             }
             if (span < 262_144 and span < slice.len * 3) {
                 const bins: usize = @intCast(span + 1);
-                const counts = ws.scratch.dense_u16_counts[0..bins];
+                const counts = ws.body.general.scratch.dense_u16_counts[0..bins];
                 @memset(counts, 0);
                 if (!countDenseU16NoAlias(slice.ptr, slice.len, lo, counts.ptr)) return false;
                 emitDenseCounts(u16, slice, lo, counts);
@@ -370,7 +391,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             assert(sp.* >= 1 and sp.* <= P.work_stack_capacity);
             while (sp.* > 0) {
                 sp.* -= 1;
-                const item = ws.work_stack[sp.*];
+                const item = ws.body.general.work_stack[sp.*];
                 assert(item.start + item.len <= data.len);
                 const slice = data[item.start .. item.start + item.len];
                 if (slice.len <= 64) {
@@ -410,14 +431,14 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             const slice = data[parent.start .. parent.start + parent.len];
             assert(slice.len > P.leaf_keys_max and fanout >= 2 and fanout <= P.core_buckets_max);
             const sample_n: usize = @min(@as(usize, 4096), @max(@as(usize, 1024), slice.len / 64));
-            const sample = ws.scratch.full[0..sample_n];
+            const sample = ws.body.general.scratch.full[0..sample_n];
             const stride = slice.len / sample_n;
             var rng: u32 = 0x517C_C1B7;
             for (0..sample_n) |i| {
                 sample[i] = slice[i * stride + keys.jitteredOffset(&rng, stride)];
             }
-            const seg_counts: *[Scatter.cdf_segments]u32 = @ptrCast(ws.scratch.full[4096 .. 4096 + Scatter.cdf_segments].ptr);
-            const model = Scatter.buildCdfModel(sample, parent.lo, parent.hi, fanout, &ws.cdf_lut, seg_counts) orelse return false;
+            const seg_counts: *[Scatter.cdf_segments]u32 = @ptrCast(ws.body.general.scratch.full[4096 .. 4096 + Scatter.cdf_segments].ptr);
+            const model = Scatter.buildCdfModel(sample, parent.lo, parent.hi, fanout, &ws.body.general.cdf_lut, seg_counts) orelse return false;
             const sc_ws = makeScatterScratch(ws);
             const total_buckets = if (parent.sampled)
                 @call(.never_inline, Scatter.partitionCdf, .{ true, slice, model, sc_ws })
@@ -434,8 +455,8 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             const leaf_sc = makeLeafScratch(ws);
             const base_sp = sp.*;
             for (0..total_buckets) |b| {
-                const c_start = parent.start + ws.bucket_starts[b];
-                const c_len = ws.bucket_starts[b + 1] - ws.bucket_starts[b];
+                const c_start = parent.start + ws.body.general.bucket_starts[b];
+                const c_len = ws.body.general.bucket_starts[b + 1] - ws.body.general.bucket_starts[b];
                 if (c_len <= 1) continue;
                 const child_slice = data[c_start .. c_start + c_len];
                 if (c_len <= 64) {
@@ -494,8 +515,8 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             for (0..res.total_buckets) |b| {
                 const is_core = !parent.sampled or (b > 0 and b + 1 < res.total_buckets);
                 const next_off: Ops.Unsigned = if (use_step and is_core) stepper.nextCeil() else prev_off;
-                const c_start = parent.start + ws.bucket_starts[b];
-                const c_len = ws.bucket_starts[b + 1] - ws.bucket_starts[b];
+                const c_start = parent.start + ws.body.general.bucket_starts[b];
+                const c_len = ws.body.general.bucket_starts[b + 1] - ws.body.general.bucket_starts[b];
                 if (c_len > 1) {
                     const child_slice = data[c_start .. c_start + c_len];
                     if (c_len <= 64) {
@@ -574,12 +595,12 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             var max_idx: u32 = base_sp;
             var idx: u32 = base_sp + 1;
             while (idx < end_sp) : (idx += 1) {
-                if (ws.work_stack[idx].len > ws.work_stack[max_idx].len) max_idx = idx;
+                if (ws.body.general.work_stack[idx].len > ws.body.general.work_stack[max_idx].len) max_idx = idx;
             }
-            const tmp = ws.work_stack[base_sp];
-            ws.work_stack[base_sp] = ws.work_stack[max_idx];
-            ws.work_stack[max_idx] = tmp;
-            assert(ws.work_stack[base_sp].len >= ws.work_stack[max_idx].len);
+            const tmp = ws.body.general.work_stack[base_sp];
+            ws.body.general.work_stack[base_sp] = ws.body.general.work_stack[max_idx];
+            ws.body.general.work_stack[max_idx] = tmp;
+            assert(ws.body.general.work_stack[base_sp].len >= ws.body.general.work_stack[max_idx].len);
         }
 
         fn computeChildRange(
@@ -755,46 +776,49 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
 
         inline fn pushWork(ws: *Workspace, sp: *u32, item: WorkItem) void {
             assert(sp.* < P.work_stack_capacity and item.len > 0);
-            ws.work_stack[sp.*] = item;
+            ws.body.general.work_stack[sp.*] = item;
             sp.* += 1;
             assert(sp.* <= P.work_stack_capacity);
         }
 
         inline fn makeScatterScratch(ws: *Workspace) Scatter.Scratch {
-            assert(ws.scratch.full.len >= P.scratch_keys_count);
+            const g = &ws.body.general;
+            assert(g.scratch.full.len >= P.scratch_keys_count);
             return .{
-                .staging = &ws.scratch.full,
-                .bucket_counts = &ws.bucket_counts,
-                .bucket_starts = &ws.bucket_starts,
-                .frag_lens = &ws.frag_lens,
-                .write_blks = &ws.write_blks,
-                .read_end_blks = &ws.read_end_blks,
-                .swap_bufs = &ws.swap_bufs,
-                .overflow_buf = &ws.overflow_buf,
+                .staging = &g.scratch.full,
+                .bucket_counts = &g.bucket_counts,
+                .bucket_starts = &g.bucket_starts,
+                .frag_lens = &g.frag_lens,
+                .write_blks = &g.write_blks,
+                .read_end_blks = &g.read_end_blks,
+                .swap_bufs = &g.swap_bufs,
+                .overflow_buf = &g.overflow_buf,
             };
         }
 
         inline fn makeLeafScratch(ws: *Workspace) Leaves.LeafScratch {
-            assert(ws.scratch.leaf.items.len >= P.leaf_keys_max);
+            const g = &ws.body.general;
+            assert(g.scratch.leaf.items.len >= P.leaf_keys_max);
             const ovf_start: usize = P.placement_slots_max + P.placement_guard_slots;
             return .{
-                .items = ws.scratch.full[0..ovf_start],
-                .overflow = ws.scratch.full[ovf_start .. ovf_start + P.placement_overflow_max],
-                .leaf_items = &ws.scratch.leaf.items,
-                .bitmap = &ws.placement_bitmap,
-                .digit_lo = &ws.scratch.leaf.digit_lo,
-                .digit_hi = &ws.scratch.leaf.digit_hi,
-                .offsets_primary = &ws.scratch.leaf.offsets_primary,
-                .leaf_stack = &ws.leaf_stack,
+                .items = g.scratch.full[0..ovf_start],
+                .overflow = g.scratch.full[ovf_start .. ovf_start + P.placement_overflow_max],
+                .leaf_items = &g.scratch.leaf.items,
+                .bitmap = &g.placement_bitmap,
+                .digit_lo = &g.scratch.leaf.digit_lo,
+                .digit_hi = &g.scratch.leaf.digit_hi,
+                .offsets_primary = &g.scratch.leaf.offsets_primary,
+                .leaf_stack = &g.leaf_stack,
             };
         }
 
         inline fn makeDupScratch(ws: *Workspace) Dups.DupScratch {
-            assert(ws.scratch.dup.keys_table.len == P.dup_large_slots);
+            const g = &ws.body.general;
+            assert(g.scratch.dup.keys_table.len == P.dup_large_slots);
             return .{
-                .keys_table = &ws.scratch.dup.keys_table,
-                .counts_table = &ws.scratch.dup.counts_table,
-                .occupied_slots = &ws.scratch.dup.occupied_slots,
+                .keys_table = &g.scratch.dup.keys_table,
+                .counts_table = &g.scratch.dup.counts_table,
+                .occupied_slots = &g.scratch.dup.occupied_slots,
             };
         }
     };
@@ -819,8 +843,10 @@ comptime {
     assert(@sizeOf(SorterU32.Workspace) <= 896 * 1024);
     assert(@sizeOf(SorterU64.Workspace) == @sizeOf(SorterI64.Workspace));
     assert(@sizeOf(SorterU64.Workspace) == @sizeOf(SorterF64.Workspace));
-    assert(@offsetOf(SorterU64.Workspace, "canary_mid") == @offsetOf(SorterI64.Workspace, "canary_mid"));
-    assert(@offsetOf(SorterU64.Workspace, "canary_mid") == @offsetOf(SorterF64.Workspace, "canary_mid"));
+    assert(@offsetOf(SorterU64.Workspace, "body") == @offsetOf(SorterI64.Workspace, "body"));
+    assert(@offsetOf(SorterU64.Workspace, "body") == @offsetOf(SorterF64.Workspace, "body"));
+    assert(@offsetOf(SorterU64.GeneralState, "canary_mid") == @offsetOf(SorterI64.GeneralState, "canary_mid"));
+    assert(@offsetOf(SorterU64.GeneralState, "canary_mid") == @offsetOf(SorterF64.GeneralState, "canary_mid"));
     assert(@offsetOf(SorterU64.Workspace, "canary_tail") == @offsetOf(SorterI64.Workspace, "canary_tail"));
     assert(@offsetOf(SorterU64.Workspace, "canary_tail") == @offsetOf(SorterF64.Workspace, "canary_tail"));
 }
