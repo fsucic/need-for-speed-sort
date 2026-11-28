@@ -253,6 +253,118 @@ pub fn LeafFinishers(
             assert(i == n);
         }
 
+        /// Skew-immune fused multi-pass L1D-histogram LSD radix finisher (`<= 6` passes of `<= 11` bits,
+        /// `<= 24 KiB` histograms inside `ls.digit_lo`, O(1) SP-LSD zero-entropy skip).
+        /// Finishes fractally-skewed 50..64-bit integer leaves (OSM, lognormal) in deterministic L2 time!
+        pub fn runMultiPassLsdLeaf(data: []T, low: T, high: T, ls: LeafScratch) void {
+            comptime assert(!Ops.is_float);
+            assert(data.len >= 64 and data.len <= ls.leaf_items.len and data.len < std.math.maxInt(u16));
+            const span = Ops.distance(high, low);
+            if (span == 0) return;
+            const width_bits: u32 = Ops.bit_width - @as(u32, @clz(span));
+            const passes: usize = (width_bits + 10) / 11;
+            assert(passes >= 1 and passes <= 6);
+            var shifts: [6]Ops.ShiftInt = @splat(0);
+            var masks: [6]Ops.Unsigned = @splat(0);
+            var bins: [6]usize = @splat(0);
+            var bit_pos: u32 = 0;
+            for (0..passes) |p| {
+                const rem_bits = width_bits - bit_pos;
+                const rem_p: u32 = @intCast(passes - p);
+                const w: u32 = (rem_bits + rem_p - 1) / rem_p;
+                assert(w >= 1 and w <= 11);
+                shifts[p] = @intCast(bit_pos);
+                bins[p] = @as(usize, 1) << @intCast(w);
+                masks[p] = @as(Ops.Unsigned, @intCast(bins[p] - 1));
+                bit_pos += w;
+            }
+            const hists = ls.digit_lo[0 .. passes * 2048];
+            @memset(hists, 0);
+            switch (passes) {
+                1 => countMultiLsdNoAlias(1, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
+                2 => countMultiLsdNoAlias(2, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
+                3 => countMultiLsdNoAlias(3, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
+                4 => countMultiLsdNoAlias(4, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
+                5 => countMultiLsdNoAlias(5, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
+                else => countMultiLsdNoAlias(6, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
+            }
+            const d0 = Ops.distance(data[0], low);
+            var src_ptr: [*]T = data.ptr;
+            var dst_ptr: [*]T = ls.leaf_items.ptr;
+            var active_passes: usize = 0;
+            for (0..passes) |p| {
+                const h = hists[p * 2048 .. p * 2048 + bins[p]];
+                const b0: usize = @intCast((d0 >> shifts[p]) & masks[p]);
+                if (h[b0] == data.len) continue;
+                exclusiveScanU16(h);
+                scatterLsdPassNoAlias(src_ptr, dst_ptr, data.len, low, shifts[p], masks[p], h.ptr);
+                const tmp = src_ptr;
+                src_ptr = dst_ptr;
+                dst_ptr = tmp;
+                active_passes += 1;
+            }
+            if ((active_passes & 1) == 1) @memcpy(data, ls.leaf_items[0..data.len]);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        fn countMultiLsdNoAlias(
+            comptime passes: usize,
+            noalias data: [*]const T,
+            n: usize,
+            low: T,
+            shifts: *const [6]Ops.ShiftInt,
+            masks: *const [6]Ops.Unsigned,
+            noalias hists: [*]u16,
+        ) void {
+            comptime assert(passes >= 1 and passes <= 6);
+            assert(n >= 64);
+            const low_u: Ops.Unsigned = @bitCast(low);
+            var sh: [passes]Ops.ShiftInt = undefined;
+            var mk: [passes]Ops.Unsigned = undefined;
+            inline for (0..passes) |p| {
+                sh[p] = shifts[p];
+                mk[p] = masks[p];
+            }
+            for (0..n) |i| {
+                const d: Ops.Unsigned = @as(Ops.Unsigned, @bitCast(data[i])) -% low_u;
+                inline for (0..passes) |p| {
+                    hists[p * 2048 + @as(usize, @intCast((d >> sh[p]) & mk[p]))] += 1;
+                }
+            }
+            assert(n >= 64);
+        }
+
+        fn scatterLsdPassNoAlias(
+            noalias src: [*]const T,
+            noalias dst: [*]T,
+            n: usize,
+            low: T,
+            shift: Ops.ShiftInt,
+            mask: Ops.Unsigned,
+            noalias offs: [*]u16,
+        ) void {
+            assert(n >= 64);
+            const low_u: Ops.Unsigned = @bitCast(low);
+            var i: usize = 0;
+            while (i + 4 <= n) : (i += 4) {
+                inline for (0..4) |k| {
+                    const x = src[i + k];
+                    const b: usize = @intCast(((@as(Ops.Unsigned, @bitCast(x)) -% low_u) >> shift) & mask);
+                    const p = offs[b];
+                    offs[b] = p + 1;
+                    dst[p] = x;
+                }
+            }
+            while (i < n) : (i += 1) {
+                const x = src[i];
+                const b: usize = @intCast(((@as(Ops.Unsigned, @bitCast(x)) -% low_u) >> shift) & mask);
+                const p = offs[b];
+                offs[b] = p + 1;
+                dst[p] = x;
+            }
+            assert(i == n);
+        }
+
         const PlacementOutcome = enum { sorted, retry_split };
 
         /// Single-pass L2-hot sparse placement with `overflow[n/32]` spill buffer and `noalias` drain.
@@ -722,6 +834,11 @@ pub fn LeafFinishers(
                 if ((f.lo == f.hi and ((comptime !Ops.is_float) or isHomogeneous(sl))) or isHomogeneous(sl)) continue;
                 const use_place = allow_placement or f.passes > 0;
                 if (tryFastLeafFinishers(sl, f.lo, f.hi, ls, use_place)) continue;
+                if ((comptime !Ops.is_float) and sl.len >= 512 and (!allow_placement or f.passes > 0)) {
+                    const ex_lsd = if (f.passes == 0 and allow_placement) scanMinMax(sl) else Bounds{ .lo = f.lo, .hi = f.hi };
+                    if (ex_lsd.lo < ex_lsd.hi) runMultiPassLsdLeaf(sl, ex_lsd.lo, ex_lsd.hi, ls);
+                    continue;
+                }
                 if (f.stagnant >= 2 or f.passes >= 12) {
                     Small.iterativeIntroSort(sl);
                     continue;

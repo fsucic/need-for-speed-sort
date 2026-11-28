@@ -549,5 +549,189 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
                 @memcpy(src[bwrite..bend], frag[head_gap..]);
             }
         }
+
+        pub const cdf_segments: u32 = 2048;
+
+        pub const CdfSeg = extern struct {
+            base: u32,
+            delta: u32,
+        };
+
+        pub const CdfModel = struct {
+            low: T,
+            high: T,
+            low_u: Ops.Unsigned,
+            span: Ops.Unsigned,
+            recip: Ops.Unsigned,
+            bins_count: u32,
+            lut: *const [cdf_segments]CdfSeg,
+        };
+
+        /// Builds a provably monotonic 2,048-segment fixed-point Piecewise-Linear CDF (`16 KiB` in L1D)
+        /// from a raw sample slice (`1024..4096` keys): zero floats, zero branches, exact range `[0, B-1]`.
+        pub fn buildCdfModel(
+            sample: []const T,
+            low: T,
+            high: T,
+            bins_count: u32,
+            lut: *[cdf_segments]CdfSeg,
+            seg_counts: *[cdf_segments]u32,
+        ) ?CdfModel {
+            assert(sample.len >= 256 and bins_count >= 2 and bins_count <= total_buckets_max - 2);
+            if (!(low < high)) return null;
+            const low_u: Ops.Unsigned = if (comptime Ops.is_float) Ops.toSortable(low) else @bitCast(low);
+            const span: Ops.Unsigned = Ops.distance(high, low);
+            if (span < cdf_segments) return null;
+            const recip: Ops.Unsigned = if (comptime @sizeOf(T) == 8)
+                @intCast((@as(u128, cdf_segments) << 64) / (@as(u128, span) + 1))
+            else
+                @intCast((@as(u64, cdf_segments) << 32) / (@as(u64, span) + 1));
+            @memset(seg_counts, 0);
+            var total_core: u64 = 0;
+            for (sample) |x| {
+                const xu: Ops.Unsigned = if (comptime Ops.is_float) Ops.toSortable(x) else @bitCast(x);
+                const d: Ops.Unsigned = xu -% low_u;
+                if (d <= span) {
+                    const seg_idx: usize = @intCast(fixedPos(d, recip) >> 32);
+                    seg_counts[seg_idx] += 1;
+                    total_core += 1;
+                }
+            }
+            if (total_core < 64) return null;
+            const max_coord: u64 = (@as(u64, bins_count) << 16) - 1;
+            var prefix: u64 = 0;
+            var prev_coord: u32 = 0;
+            for (0..cdf_segments) |k| {
+                prefix += seg_counts[k];
+                const next_coord: u32 = @intCast((prefix * max_coord) / total_core);
+                lut[k] = .{ .base = prev_coord, .delta = next_coord - prev_coord };
+                prev_coord = next_coord;
+            }
+            assert(lut[0].base == 0 and prev_coord == max_coord);
+            assert(prefix == total_core);
+            return .{ .low = low, .high = high, .low_u = low_u, .span = span, .recip = recip, .bins_count = bins_count, .lut = lut };
+        }
+
+        inline fn fixedPos(d: Ops.Unsigned, recip: Ops.Unsigned) u64 {
+            assert(recip > 0);
+            if (comptime @sizeOf(T) == 8) {
+                return @intCast((@as(u128, d) * @as(u128, recip)) >> 32);
+            }
+            return @as(u64, d) * @as(u64, recip);
+        }
+
+        inline fn classifyCdfCore(d: Ops.Unsigned, recip: Ops.Unsigned, noalias lut: [*]const CdfSeg) u32 {
+            const p = fixedPos(d, recip);
+            const seg_idx: usize = @intCast(p >> 32);
+            assert(seg_idx < cdf_segments);
+            const seg = lut[seg_idx];
+            const frac: u64 = @as(u32, @truncate(p));
+            return (seg.base + @as(u32, @intCast((frac * @as(u64, seg.delta)) >> 32))) >> 16;
+        }
+
+        inline fn classifyCdfReadOnly(comptime sampled: bool, m: CdfModel, x: T) u32 {
+            const xu: Ops.Unsigned = if (comptime Ops.is_float) Ops.toSortable(x) else @bitCast(x);
+            const d: Ops.Unsigned = xu -% m.low_u;
+            if (comptime sampled) {
+                if (d > m.span) {
+                    @branchHint(.unlikely);
+                    return if (x < m.low) 0 else m.bins_count + 1;
+                }
+                const res = classifyCdfCore(d, m.recip, m.lut) + 1;
+                assert(res <= m.bins_count);
+                return res;
+            }
+            const res = classifyCdfCore(d, m.recip, m.lut);
+            assert(res < m.bins_count);
+            return res;
+        }
+
+        /// Branchless 4-op Learned Piecewise-Linear CDF block partition (reuses cycle-leader permute & margins).
+        pub fn partitionCdf(comptime sampled: bool, src: []T, m: CdfModel, ws: Scratch) u32 {
+            const total_buckets: u32 = m.bins_count + (if (comptime sampled) 2 else 0);
+            assert(total_buckets >= 2 and total_buckets <= total_buckets_max);
+            assert(ws.staging.len >= @as(usize, total_buckets) * block_keys and src.len > block_keys);
+            @memset(ws.bucket_counts[0..total_buckets], 0);
+            @memset(ws.frag_lens[0..total_buckets], 0);
+            const flushed = @call(.never_inline, classifyCdfNoAlias, .{
+                sampled, src.ptr, src.len, ws.staging.ptr, ws.frag_lens, ws.bucket_counts, m,
+            });
+            for (0..total_buckets) |b| ws.bucket_counts[b] += ws.frag_lens[b];
+            const overflow_bucket = setupPointers(src.len, flushed, total_buckets, ws);
+            const has_overflow = permuteBlocksCdf(sampled, src, m, total_buckets, ws);
+            writeMargins(src, total_buckets, overflow_bucket, has_overflow, ws);
+            assert(ws.bucket_starts[0] == 0 and ws.bucket_starts[total_buckets] == src.len);
+            return total_buckets;
+        }
+
+        fn classifyCdfNoAlias(
+            comptime sampled: bool,
+            noalias src_ptr: [*]T,
+            n: usize,
+            noalias staging_ptr: [*]T,
+            noalias flens: [*]u32,
+            noalias counts: [*]usize,
+            m: CdfModel,
+        ) usize {
+            assert(n > block_keys and m.bins_count >= 2);
+            const low_u = m.low_u;
+            const span = m.span;
+            const recip = m.recip;
+            const lut: [*]const CdfSeg = m.lut;
+            var write_pos: usize = 0;
+            for (0..n) |i| {
+                const x = src_ptr[i];
+                const xu: Ops.Unsigned = if (comptime Ops.is_float) Ops.toSortable(x) else @bitCast(x);
+                const d: Ops.Unsigned = xu -% low_u;
+                const b: u32 = if (comptime sampled) blk: {
+                    if (d > span) {
+                        @branchHint(.unlikely);
+                        break :blk if (x < m.low) 0 else m.bins_count + 1;
+                    }
+                    break :blk classifyCdfCore(d, recip, lut) + 1;
+                } else classifyCdfCore(d, recip, lut);
+                pushColdFlush(src_ptr, x, b, &write_pos, staging_ptr, flens, counts);
+            }
+            assert(write_pos <= n and (write_pos & block_mask) == 0);
+            return write_pos;
+        }
+
+        fn permuteBlocksCdf(comptime sampled: bool, src: []T, m: CdfModel, total_buckets: u32, ws: Scratch) bool {
+            assert(total_buckets <= total_buckets_max);
+            const max_blk: usize = src.len / block_keys;
+            var has_overflow: bool = false;
+            for (0..total_buckets) |read_b| {
+                while (ws.read_end_blks[read_b] > ws.write_blks[read_b]) {
+                    ws.read_end_blks[read_b] -= 1;
+                    const src_off: usize = ws.read_end_blks[read_b] * block_keys;
+                    @memcpy(&ws.swap_bufs[0], src[src_off .. src_off + block_keys]);
+                    var dest_b = classifyCdfReadOnly(sampled, m, ws.swap_bufs[0][0]);
+                    var cur_swap: u1 = 0;
+                    while (true) {
+                        const w_blk = ws.write_blks[dest_b];
+                        ws.write_blks[dest_b] = w_blk + 1;
+                        if (w_blk >= ws.read_end_blks[dest_b]) {
+                            if (w_blk >= max_blk) {
+                                assert(!has_overflow);
+                                @memcpy(ws.overflow_buf, &ws.swap_bufs[cur_swap]);
+                                has_overflow = true;
+                            } else {
+                                @memcpy(src[w_blk * block_keys .. (w_blk + 1) * block_keys], &ws.swap_bufs[cur_swap]);
+                            }
+                            break;
+                        }
+                        const dst_off: usize = w_blk * block_keys;
+                        const inc_b = classifyCdfReadOnly(sampled, m, src[dst_off]);
+                        if (inc_b == dest_b) continue;
+                        @memcpy(&ws.swap_bufs[1 - cur_swap], src[dst_off .. dst_off + block_keys]);
+                        @memcpy(src[dst_off .. dst_off + block_keys], &ws.swap_bufs[cur_swap]);
+                        dest_b = inc_b;
+                        cur_swap = 1 - cur_swap;
+                    }
+                }
+            }
+            assert(ws.read_end_blks[total_buckets - 1] <= ws.write_blks[total_buckets - 1]);
+            return has_overflow;
+        }
     };
 }

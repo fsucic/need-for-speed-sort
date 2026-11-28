@@ -44,6 +44,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             hi: T,
             stagnant_passes: u8,
             sampled: bool,
+            skewed: bool,
         };
 
         pub const LeafScratchMem = extern struct {
@@ -88,6 +89,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             overflow_buf: [P.block_keys_count]T align(P.cache_line_bytes) = undefined,
             work_stack: [P.work_stack_capacity]WorkItem align(P.cache_line_bytes) = undefined,
             leaf_stack: [P.leaf_stack_capacity]Leaves.LeafFrame align(P.cache_line_bytes) = undefined,
+            cdf_lut: [Scatter.cdf_segments]Scatter.CdfSeg align(P.cache_line_bytes) = undefined,
             canary_mid: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
             scratch: ScratchMem align(P.cache_line_bytes) = undefined,
             canary_tail: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
@@ -114,6 +116,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             core_hi: T,
             distinct_count: u32,
             has_extreme_tail: bool,
+            is_skewed: bool,
         };
 
         /// Main entry point: sorts `data` in ascending order (NaNs last for floats)
@@ -215,6 +218,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                     .hi = sample.core_hi,
                     .stagnant_passes = 0,
                     .sampled = true,
+                    .skewed = sample.is_skewed,
                 });
             } else {
                 const ex = scanExtrema(data);
@@ -226,6 +230,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                     .hi = ex.hi,
                     .stagnant_passes = 0,
                     .sampled = false,
+                    .skewed = false,
                 });
             }
             drainWorkStack(data, ws, &sp);
@@ -259,6 +264,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             assert(slice.len > P.leaf_keys_max);
             if (!item.sampled and tryNonLeafDenseCount(slice, item.lo, item.hi, ws)) return;
             const fanout = chooseFanout(slice.len, item.lo, item.hi, item.sampled);
+            if (item.skewed and tryPartitionCdfAndDispatch(data, item, fanout, ws, sp)) return;
             const iv = Iv.init(item.lo, item.hi, fanout);
             const sc_ws = makeScatterScratch(ws);
             const res = if (item.sampled)
@@ -267,6 +273,76 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 @call(.never_inline, Scatter.partition, .{ false, slice, iv, sc_ws });
             dispatchChildren(data, item, iv, res, ws, sp);
             assert(sp.* <= P.work_stack_capacity);
+        }
+
+        /// Skew-gated 2,048-segment Piecewise-Linear CDF block scatter (16 KiB L1D LUT, 4 ops/key)
+        /// paired with skew-immune fused multi-pass 11-bit LSD leaves for fractally-skewed OSM/lognormal!
+        fn tryPartitionCdfAndDispatch(data: []T, parent: WorkItem, fanout: u32, ws: *Workspace, sp: *u32) bool {
+            const slice = data[parent.start .. parent.start + parent.len];
+            assert(slice.len > P.leaf_keys_max and fanout >= 2 and fanout <= P.core_buckets_max);
+            const sample_n: usize = @min(@as(usize, 4096), @max(@as(usize, 1024), slice.len / 64));
+            const sample = ws.scratch.full[0..sample_n];
+            const stride = slice.len / sample_n;
+            var rng: u32 = 0x517C_C1B7;
+            for (0..sample_n) |i| {
+                sample[i] = slice[i * stride + keys.jitteredOffset(&rng, stride)];
+            }
+            const seg_counts: *[Scatter.cdf_segments]u32 = @ptrCast(ws.scratch.full[4096 .. 4096 + Scatter.cdf_segments].ptr);
+            const model = Scatter.buildCdfModel(sample, parent.lo, parent.hi, fanout, &ws.cdf_lut, seg_counts) orelse return false;
+            const sc_ws = makeScatterScratch(ws);
+            const total_buckets = if (parent.sampled)
+                @call(.never_inline, Scatter.partitionCdf, .{ true, slice, model, sc_ws })
+            else
+                @call(.never_inline, Scatter.partitionCdf, .{ false, slice, model, sc_ws });
+            dispatchCdfChildren(data, parent, total_buckets, ws, sp);
+            assert(sp.* <= P.work_stack_capacity);
+            return true;
+        }
+
+        fn dispatchCdfChildren(data: []T, parent: WorkItem, total_buckets: u32, ws: *Workspace, sp: *u32) void {
+            assert(total_buckets >= 2 and total_buckets <= P.total_buckets_max);
+            const stall_limit = parent.len - parent.len / 20;
+            const leaf_sc = makeLeafScratch(ws);
+            const base_sp = sp.*;
+            for (0..total_buckets) |b| {
+                const c_start = parent.start + ws.bucket_starts[b];
+                const c_len = ws.bucket_starts[b + 1] - ws.bucket_starts[b];
+                if (c_len <= 1) continue;
+                const child_slice = data[c_start .. c_start + c_len];
+                if (c_len <= 64) {
+                    Small.sortSmall(child_slice);
+                    continue;
+                }
+                const ex = scanExtrema(child_slice);
+                if (ex.lo == ex.hi and ((comptime !Ops.is_float) or Leaves.isHomogeneous(child_slice))) continue;
+                if (c_len <= P.leaf_keys_max) {
+                    // For fractally-skewed integer leaves >= 1024 keys, bypass doomed sparse placement
+                    // so `finishLeaf` jumps directly to 2-pass or fused multi-pass 11-bit L1D LSD!
+                    const allow_pl = (comptime Ops.is_float) or c_len < 1024;
+                    Leaves.finishLeaf(child_slice, ex.lo, ex.hi, leaf_sc, allow_pl);
+                } else {
+                    const still_skew = probeSliceSkew(child_slice, ex.lo, ex.hi);
+                    enqueueLargeChild(child_slice, c_start, parent, ex.lo, ex.hi, stall_limit, still_skew, ws, sp);
+                }
+            }
+            prioritizeLargestWave(ws, base_sp, sp.*);
+            assert(sp.* <= P.work_stack_capacity);
+        }
+
+        fn probeSliceSkew(slice: []const T, lo: T, hi: T) bool {
+            assert(slice.len >= 128);
+            if (!(lo < hi)) return false;
+            const iv = Iv.init(lo, hi, 32);
+            var bins: [32]u8 = @splat(0);
+            const stride = slice.len / 64;
+            var max_c: u8 = 0;
+            for (0..64) |i| {
+                const b = iv.classify(slice[i * stride]);
+                bins[b] += 1;
+                if (bins[b] > max_c) max_c = bins[b];
+            }
+            assert(max_c <= 64);
+            return max_c >= 8;
         }
 
         /// Dispatches child buckets directly into `ws.work_stack` using 1-div Bresenham bounds.
@@ -305,7 +381,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                             if (c_len <= P.leaf_keys_max) {
                                 Leaves.finishLeaf(child_slice, bounds.lo, bounds.hi, leaf_sc, true);
                             } else {
-                                enqueueLargeChild(child_slice, c_start, parent, bounds.lo, bounds.hi, stall_limit, ws, sp);
+                                enqueueLargeChild(child_slice, c_start, parent, bounds.lo, bounds.hi, stall_limit, false, ws, sp);
                             }
                         }
                     }
@@ -323,6 +399,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             lo: T,
             hi: T,
             stall_limit: usize,
+            skewed: bool,
             ws: *Workspace,
             sp: *u32,
         ) void {
@@ -342,6 +419,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                     .hi = ex.hi,
                     .stagnant_passes = parent.stagnant_passes + 1,
                     .sampled = false,
+                    .skewed = true,
                 });
                 return;
             }
@@ -356,6 +434,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 .hi = hi,
                 .stagnant_passes = 0,
                 .sampled = false,
+                .skewed = skewed,
             });
             assert(sp.* <= P.work_stack_capacity);
         }
@@ -452,7 +531,8 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                     @min(s_hi, @as(T, @floatCast(@as(f64, @floatCast(inner_hi)) + pad)))
                 else
                     s_hi;
-                return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi };
+                const skewed = isSampleSkewed(sample, c_lo, c_hi, distinct);
+                return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi, .is_skewed = skewed };
             }
             const spread = Ops.distance(inner_hi, inner_lo);
             const has_lo = spread > 0 and s_lo < inner_lo and Ops.distance(inner_lo, s_lo) / 4 > spread;
@@ -460,7 +540,28 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             const pad = spread *| 2;
             const c_lo = if (has_lo) @max(s_lo, Ops.fromSortable(Ops.toSortable(inner_lo) -| pad)) else s_lo;
             const c_hi = if (has_hi) @min(s_hi, Ops.fromSortable(Ops.toSortable(inner_hi) +| pad)) else s_hi;
-            return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi };
+            const skewed = isSampleSkewed(sample, c_lo, c_hi, distinct);
+            return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi, .is_skewed = skewed };
+        }
+
+        /// Detects severe density skew (>= 16.7% = 10.7x average in a single 1/64th bucket: OSM 37% / lognormal)
+        /// without triggering on uniform, normal, books, fb, wiki, or exponential.
+        fn isSampleSkewed(sample: *const [512]T, core_lo: T, core_hi: T, distinct: u32) bool {
+            assert(distinct >= 1 and distinct <= 512);
+            if (distinct < 64 or !(core_lo < core_hi)) return false;
+            const iv = Iv.init(core_lo, core_hi, 64);
+            var bins: [64]u16 = @splat(0);
+            var core_n: u32 = 0;
+            var max_b: u16 = 0;
+            for (sample) |x| {
+                if (x < core_lo or core_hi < x) continue;
+                core_n += 1;
+                const b = iv.classify(x);
+                bins[b] += 1;
+                if (bins[b] > max_b) max_b = bins[b];
+            }
+            assert(max_b <= core_n);
+            return core_n >= 128 and @as(u32, max_b) * 6 >= core_n;
         }
 
         /// Four-lane ILP min/max scan across `data`.
