@@ -60,9 +60,9 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
         pub fn tryCountRepeated(data: []T, ds: DupScratch) bool {
             assert(data.len >= 64);
             if (data.len < 1024 or data.len > std.math.maxInt(u32)) return false;
-            const sample_size: u64 = if (data.len < 32_768) 128 else if (data.len < 131_072) 256 else 512;
-            const repeats: u64 = if (sample_size == 128)
-                sampleRepeats(128, data, ds)
+            const sample_size: u64 = if (data.len < 32_768) 64 else if (data.len < 131_072) 256 else 512;
+            const repeats: u64 = if (sample_size == 64)
+                sampleRepeats(64, data, ds)
             else if (sample_size == 256)
                 sampleRepeats(256, data, ds)
             else

@@ -51,7 +51,6 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             digit_lo: [P.digit_bins_max]u16,
             digit_hi: [P.digit_bins_max]u16,
             offsets_primary: [P.count_bins_max + 1]u16,
-            leaf_stack: [P.leaf_stack_capacity]Leaves.LeafFrame,
         };
 
         pub const DupScratchMem = extern struct {
@@ -88,6 +87,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             swap_bufs: [2][P.block_keys_count]T align(P.cache_line_bytes) = undefined,
             overflow_buf: [P.block_keys_count]T align(P.cache_line_bytes) = undefined,
             work_stack: [P.work_stack_capacity]WorkItem align(P.cache_line_bytes) = undefined,
+            leaf_stack: [P.leaf_stack_capacity]Leaves.LeafFrame align(P.cache_line_bytes) = undefined,
             canary_mid: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
             scratch: ScratchMem align(P.cache_line_bytes) = undefined,
             canary_tail: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
@@ -430,23 +430,25 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 const lo_gap = @as(f64, @floatCast(inner_lo)) - @as(f64, @floatCast(s_lo));
                 const hi_gap = @as(f64, @floatCast(s_hi)) - @as(f64, @floatCast(inner_hi));
                 const ok_sp = spread > 0.0 and std.math.isFinite(spread);
-                const has_lo = ok_sp and s_lo < inner_lo and (!std.math.isFinite(lo_gap) or lo_gap > spread * 64.0);
-                const has_hi = ok_sp and inner_hi < s_hi and (!std.math.isFinite(hi_gap) or hi_gap > spread * 64.0);
-                const c_lo: T = if (has_lo and std.math.isFinite(@as(f64, @floatCast(inner_lo)) - spread))
-                    @max(s_lo, @as(T, @floatCast(@as(f64, @floatCast(inner_lo)) - spread)))
+                const has_lo = ok_sp and s_lo < inner_lo and (!std.math.isFinite(lo_gap) or lo_gap > spread * 4.0);
+                const has_hi = ok_sp and inner_hi < s_hi and (!std.math.isFinite(hi_gap) or hi_gap > spread * 4.0);
+                const pad = spread * 2.0;
+                const c_lo: T = if (has_lo and std.math.isFinite(@as(f64, @floatCast(inner_lo)) - pad))
+                    @max(s_lo, @as(T, @floatCast(@as(f64, @floatCast(inner_lo)) - pad)))
                 else
                     s_lo;
-                const c_hi: T = if (has_hi and std.math.isFinite(@as(f64, @floatCast(inner_hi)) + spread))
-                    @min(s_hi, @as(T, @floatCast(@as(f64, @floatCast(inner_hi)) + spread)))
+                const c_hi: T = if (has_hi and std.math.isFinite(@as(f64, @floatCast(inner_hi)) + pad))
+                    @min(s_hi, @as(T, @floatCast(@as(f64, @floatCast(inner_hi)) + pad)))
                 else
                     s_hi;
                 return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi };
             }
             const spread = Ops.distance(inner_hi, inner_lo);
-            const has_lo = spread > 0 and s_lo < inner_lo and Ops.distance(inner_lo, s_lo) / 64 > spread;
-            const has_hi = spread > 0 and inner_hi < s_hi and Ops.distance(s_hi, inner_hi) / 64 > spread;
-            const c_lo = if (has_lo) @max(s_lo, Ops.fromSortable(Ops.toSortable(inner_lo) -| spread)) else s_lo;
-            const c_hi = if (has_hi) @min(s_hi, Ops.fromSortable(Ops.toSortable(inner_hi) +| spread)) else s_hi;
+            const has_lo = spread > 0 and s_lo < inner_lo and Ops.distance(inner_lo, s_lo) / 4 > spread;
+            const has_hi = spread > 0 and inner_hi < s_hi and Ops.distance(s_hi, inner_hi) / 4 > spread;
+            const pad = spread *| 2;
+            const c_lo = if (has_lo) @max(s_lo, Ops.fromSortable(Ops.toSortable(inner_lo) -| pad)) else s_lo;
+            const c_hi = if (has_hi) @min(s_hi, Ops.fromSortable(Ops.toSortable(inner_hi) +| pad)) else s_hi;
             return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi };
         }
 
@@ -539,7 +541,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 .digit_lo = &ws.scratch.leaf.digit_lo,
                 .digit_hi = &ws.scratch.leaf.digit_hi,
                 .offsets_primary = &ws.scratch.leaf.offsets_primary,
-                .leaf_stack = &ws.scratch.leaf.leaf_stack,
+                .leaf_stack = &ws.leaf_stack,
             };
         }
 

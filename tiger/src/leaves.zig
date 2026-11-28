@@ -27,7 +27,7 @@ pub fn LeafFinishers(
         assert(std.math.isPowerOfTwo(count_bins_max));
         assert(std.math.isPowerOfTwo(digit_bins_max));
         assert(digit_bins_max >= count_bins_max);
-        assert(std.math.isPowerOfTwo(placement_slots_max));
+        assert((placement_slots_max & 63) == 0 and placement_slots_max >= 65_536);
         assert(placement_bitmap_words >= (placement_slots_max / 64) + 2);
         assert(leaf_stack_capacity >= 256);
     }
@@ -36,10 +36,10 @@ pub fn LeafFinishers(
         const Bounds = struct { lo: T, hi: T };
 
         pub const LeafFrame = extern struct {
-            start: usize,
-            len: usize,
             lo: T,
             hi: T,
+            start: u16,
+            len: u16,
             stagnant: u8,
             passes: u8,
         };
@@ -67,12 +67,15 @@ pub fn LeafFinishers(
 
             const counts = ls.digit_lo[0..bins];
             @memset(counts, 0);
-            for (data) |x| counts[@intCast(Ops.distance(x, low))] += 1;
+            countSingleton4xNoAlias(data.ptr, data.len, low, counts.ptr);
 
             var out: usize = 0;
             for (0..bins) |b| {
                 const c: usize = counts[b];
-                if (c > 0) {
+                if (c == 1) {
+                    data[out] = Ops.addOffset(low, @intCast(b));
+                    out += 1;
+                } else if (c > 1) {
                     const val = Ops.addOffset(low, @intCast(b));
                     @memset(data[out .. out + c], val);
                     out += c;
@@ -80,6 +83,21 @@ pub fn LeafFinishers(
             }
             assert(out == data.len and !(data[data.len - 1] < data[0]));
             return true;
+        }
+
+        fn countSingleton4xNoAlias(noalias src: [*]const T, n: usize, low: T, noalias counts: [*]u16) void {
+            assert(n >= 2);
+            const low_u: Ops.Unsigned = @bitCast(low);
+            var i: usize = 0;
+            while (i + 4 <= n) : (i += 4) {
+                inline for (0..4) |k| {
+                    counts[@intCast(@as(Ops.Unsigned, @bitCast(src[i + k])) -% low_u)] += 1;
+                }
+            }
+            while (i < n) : (i += 1) {
+                counts[@intCast(@as(Ops.Unsigned, @bitCast(src[i])) -% low_u)] += 1;
+            }
+            assert(i == n);
         }
 
         /// Two-pass stable LSD digit scatter ping-pong (`data -> leaf_items -> data`) up to 30-bit spans.
@@ -187,8 +205,8 @@ pub fn LeafFinishers(
         const PlacementOutcome = enum { sorted, retry_split };
 
         /// Single-pass L2-hot sparse placement with `overflow[n/32]` spill buffer and `noalias` drain.
-        /// Targets ~4x slots (up to 65,536 = 512 KiB L2-hot) so bell curves (normal/signednormal)
-        /// at 10K finish in one pass instead of overflowing.
+        /// Targets ~4x slots for small leaves (bell-curve friendly) and up to `placement_slots_max`
+        /// (86,016 u64s = 672 KiB, non-pow2 `mulh`) so 100M / 2048 = 48,828 keys finish in ONE leaf pass!
         pub fn tryPlacementLeaf(data: []T, low: T, high: T, ls: LeafScratch) PlacementOutcome {
             assert(data.len >= 64);
             const needed_slots: usize = @min(
@@ -226,21 +244,23 @@ pub fn LeafFinishers(
         };
 
         fn initIntMap(low: T, high: T, slot_count: u32, n: usize) IntMap {
-            assert(low < high and std.math.isPowerOfTwo(slot_count));
+            assert(low < high and slot_count >= 64 and (slot_count & 63) == 0);
             const span = Ops.distance(high, low);
             assert(span >= slot_count);
-            const span_bits: u32 = Ops.bit_width - @as(u32, @clz(span));
-            const slot_bits: u32 = @intCast(std.math.log2_int(u32, slot_count));
-            const shift: Ops.ShiftInt = @intCast(span_bits - slot_bits);
-            const shift_bins = span >> shift;
-            const use_mulh = (shift_bins < (slot_count * 5) / 8) or (n * 3 > shift_bins);
-            const recip: Ops.Unsigned = if (use_mulh) blk: {
-                if (comptime @sizeOf(T) == 8) {
-                    break :blk @intCast((@as(u128, slot_count) << 64) / (@as(u128, span) + 1));
+            if (std.math.isPowerOfTwo(slot_count)) {
+                const span_bits: u32 = Ops.bit_width - @as(u32, @clz(span));
+                const slot_bits: u32 = @intCast(std.math.log2_int(u32, slot_count));
+                const shift: Ops.ShiftInt = @intCast(span_bits - slot_bits);
+                const shift_bins = span >> shift;
+                if (shift_bins >= (slot_count * 5) / 8 and n * 3 <= shift_bins) {
+                    return .{ .low_u = @bitCast(low), .shift = shift, .recip = 0, .use_mulh = false };
                 }
-                break :blk @intCast((@as(u64, slot_count) << 32) / (@as(u64, span) + 1));
-            } else 0;
-            return .{ .low_u = @bitCast(low), .shift = shift, .recip = recip, .use_mulh = use_mulh };
+            }
+            const recip: Ops.Unsigned = if (comptime @sizeOf(T) == 8)
+                @intCast((@as(u128, slot_count) << 64) / (@as(u128, span) + 1))
+            else
+                @intCast((@as(u64, slot_count) << 32) / (@as(u64, span) + 1));
+            return .{ .low_u = @bitCast(low), .shift = 0, .recip = recip, .use_mulh = true };
         }
 
         fn runPlacementInt(
@@ -251,7 +271,7 @@ pub fn LeafFinishers(
             word_count: usize,
             ls: LeafScratch,
         ) PlacementOutcome {
-            assert(low < high and std.math.isPowerOfTwo(slot_count));
+            assert(low < high and slot_count >= 64 and (slot_count & 63) == 0);
             if (Ops.distance(high, low) < slot_count) return .retry_split;
             const im = initIntMap(low, high, slot_count, data.len);
             const bitmap = ls.bitmap[0..word_count];
@@ -580,15 +600,17 @@ pub fn LeafFinishers(
 
         /// Main zero-recursion, zero-stack-frame L2->L1D leaf finisher (uses `ls.leaf_stack`).
         pub fn finishLeaf(data: []T, low: T, high: T, ls: LeafScratch, allow_placement: bool) void {
-            assert(data.len <= ls.leaf_items.len);
+            assert(data.len <= ls.leaf_items.len and data.len <= std.math.maxInt(u16));
             const stack = ls.leaf_stack;
             var sp: usize = 1;
-            stack[0] = .{ .start = 0, .len = data.len, .lo = low, .hi = high, .stagnant = 0, .passes = 0 };
+            stack[0] = .{ .start = 0, .len = @intCast(data.len), .lo = low, .hi = high, .stagnant = 0, .passes = 0 };
 
             while (sp > 0) {
                 sp -= 1;
                 const f = stack[sp];
-                const sl = data[f.start .. f.start + f.len];
+                const f_start: usize = f.start;
+                const f_len: usize = f.len;
+                const sl = data[f_start .. f_start + f_len];
                 if (sl.len <= 64) {
                     Small.sortSmall(sl);
                     continue;
@@ -610,7 +632,7 @@ pub fn LeafFinishers(
                     cur_hi = ex.hi;
                     if (shrank and tryFastLeafFinishers(sl, cur_lo, cur_hi, ls, use_place)) continue;
                 }
-                splitAndFinishLeaf(f.start, sl, cur_lo, cur_hi, f.stagnant, f.passes, ls, stack, &sp);
+                splitAndFinishLeaf(f_start, sl, cur_lo, cur_hi, f.stagnant, f.passes, ls, stack, &sp);
             }
             assert(sp == 0);
         }
@@ -736,7 +758,7 @@ pub fn LeafFinishers(
                     if (stagnant >= 1 or sp.* >= stack.len) {
                         Small.iterativeIntroSort(sl[s..e]);
                     } else {
-                        stack[sp.*] = .{ .start = base + s, .len = len, .lo = ex.lo, .hi = ex.hi, .stagnant = stagnant + 1, .passes = passes + 1 };
+                        stack[sp.*] = .{ .start = @intCast(base + s), .len = @intCast(len), .lo = ex.lo, .hi = ex.hi, .stagnant = stagnant + 1, .passes = passes + 1 };
                         sp.* += 1;
                     }
                 } else {
@@ -745,7 +767,7 @@ pub fn LeafFinishers(
                         scanMinMax(sl[s..e])
                     else
                         .{ .lo = cb.lo, .hi = cb.hi };
-                    stack[sp.*] = .{ .start = base + s, .len = len, .lo = ex.lo, .hi = ex.hi, .stagnant = 0, .passes = passes + 1 };
+                    stack[sp.*] = .{ .start = @intCast(base + s), .len = @intCast(len), .lo = ex.lo, .hi = ex.hi, .stagnant = 0, .passes = passes + 1 };
                     sp.* += 1;
                 }
             }
