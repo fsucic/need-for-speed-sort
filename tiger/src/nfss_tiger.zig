@@ -134,7 +134,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 ws.assertCanariesIntact();
                 return;
             }
-            if (active.len >= 128 and Runs.tryNearlySorted(active, &ws.scratch.full)) {
+            if (active.len >= 128 and Runs.tryNearlySortedSplit(active, &ws.scratch.full, ws, sortSubrangeEntry)) {
                 ws.assertCanariesIntact();
                 return;
             }

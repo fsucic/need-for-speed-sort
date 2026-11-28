@@ -273,8 +273,8 @@ pub fn RunOps(comptime T: type) type {
             assert(!(dst[dst.len - 1] < dst[0]));
         }
 
-        /// Nested-loop dominant-stream merge for skewed runs (6:1..32:1, e.g. tail10):
-        /// keeps the rare-side key pinned in a register and prevents LLVM csel if-conversion.
+        /// 8-key block-skip branch-predicted merge for skewed runs (8:1..512:1, e.g. tail1 & Cook-Kim):
+        /// skips 8-key sorted stretches in one compare + vectorized copy, avoiding binary-search mispredicts!
         fn mergeBranchyLeft(data: []T, tmp: []const T, mid: usize) void {
             assert(tmp.len == mid and mid < data.len);
             var a: usize = 0;
@@ -282,6 +282,12 @@ pub fn RunOps(comptime T: type) type {
             var dst: usize = 0;
             while (a < mid and b < data.len) {
                 const av = tmp[a];
+                while (b + 8 <= data.len and data[b + 7] < av) {
+                    const v: @Vector(8, T) = data[b..][0..8].*;
+                    data[dst..][0..8].* = v;
+                    dst += 8;
+                    b += 8;
+                }
                 while (b < data.len and data[b] < av) {
                     data[dst] = data[b];
                     dst += 1;
@@ -303,6 +309,12 @@ pub fn RunOps(comptime T: type) type {
             var dst: usize = data.len;
             while (a > 0 and b > 0) {
                 const bv = tmp[b - 1];
+                while (a >= 8 and bv < data[a - 8]) {
+                    a -= 8;
+                    dst -= 8;
+                    const v: @Vector(8, T) = data[a..][0..8].*;
+                    data[dst..][0..8].* = v;
+                }
                 while (a > 0 and bv < data[a - 1]) {
                     dst -= 1;
                     a -= 1;
@@ -325,7 +337,7 @@ pub fn RunOps(comptime T: type) type {
             }
             const tmp = scratch[0..mid];
             @memcpy(tmp, data[0..mid]);
-            if (mid * 32 < data.len - mid) {
+            if (mid * 512 < data.len - mid) {
                 mergeGallopLeft(data, tmp, mid);
                 return;
             }
@@ -358,7 +370,7 @@ pub fn RunOps(comptime T: type) type {
             }
             const tmp = scratch[0..right_len];
             @memcpy(tmp, data[mid..]);
-            if (right_len * 32 < mid) {
+            if (right_len * 512 < mid) {
                 mergeGallopRight(data, tmp, mid);
                 return;
             }
@@ -520,45 +532,165 @@ pub fn RunOps(comptime T: type) type {
             }
         }
 
-        /// Spike-resilient Cook-Kim near-sorted extractor.
-        /// Fires ONLY when jittered 256-stratum probe shows <= ~3% swaps AND estimated
-        /// displaced keys fit inside `scratch` (keeping 100K/10M 3x-5x wins while skipping
-        /// doomed 100M / 5%-swap scans in <1us so sparse placement crushes them!).
+        /// Spike-resilient Cook-Kim near-sorted extractor (standalone entry for tests & conformance).
         pub fn tryNearlySorted(data: []T, scratch: []T) bool {
             assert(data.len >= 128);
             assert(scratch.len >= 1024);
-            if (!looksNearlySorted(data, scratch.len)) return false;
-            return cookKimExtractAndMerge(data, scratch);
+            const est_disp = probeOrderedDisplaced(data) orelse return false;
+            if (est_disp * 2 > scratch.len) return false;
+            return cookKimExtractAndMerge(data, scratch, {}, {});
         }
 
-        fn cookKimExtractAndMerge(data: []T, scratch: []T) bool {
-            assert(data.len >= 32);
-            const max_displaced = @min(scratch.len, @max(data.len / 12, @as(usize, 32)));
+        /// Bounded-scratch near-sorted handler: runs 8-key SIMD Cook-Kim directly when displaced
+        /// keys fit in `scratch`, or splits via 99%-read-only iterative Hoare partitioning so even
+        /// 100M nearly-sorted arrays finish inside 512 KiB scratch without falling back to full scatter!
+        pub fn tryNearlySortedSplit(
+            data: []T,
+            scratch: []T,
+            ctx: anytype,
+            comptime sort_general_fn: anytype,
+        ) bool {
+            assert(data.len >= 128);
+            assert(scratch.len >= 1024);
+            const est_disp = probeOrderedDisplaced(data) orelse return false;
+            if (est_disp * 2 <= scratch.len or data.len <= scratch.len * 2) {
+                return cookKimExtractAndMerge(data, scratch, ctx, sort_general_fn);
+            }
+            splitOrderedIterative(data, scratch, est_disp, ctx, sort_general_fn);
+            assert(!(data[data.len - 1] < data[0]));
+            return true;
+        }
+
+        fn splitOrderedIterative(
+            data: []T,
+            scratch: []T,
+            initial_est_disp: usize,
+            ctx: anytype,
+            comptime sort_general_fn: anytype,
+        ) void {
+            assert(data.len >= 128 and scratch.len >= 1024);
+            const Range = struct { lo: usize, hi: usize, est_disp: usize };
+            var stack: [64]Range = undefined;
+            var sp: usize = 1;
+            stack[0] = .{ .lo = 0, .hi = data.len, .est_disp = initial_est_disp };
+            while (sp > 0) {
+                sp -= 1;
+                const cur = stack[sp];
+                const slice = data[cur.lo..cur.hi];
+                if (slice.len <= 64) {
+                    Small.sortSmall(slice);
+                    continue;
+                }
+                if (cur.est_disp * 2 <= scratch.len or slice.len <= scratch.len) {
+                    if (!cookKimExtractAndMerge(slice, scratch, ctx, sort_general_fn)) {
+                        sort_general_fn(ctx, slice);
+                    }
+                    continue;
+                }
+                const a = slice[slice.len / 4];
+                const b = slice[slice.len / 2];
+                const c = slice[slice.len - 1 - slice.len / 4];
+                const pivot = if (a < b) (if (b < c) b else if (a < c) c else a) else (if (a < c) a else if (b < c) c else b);
+                const mid = partitionHoareLess(slice, pivot);
+                const left_len = mid;
+                const right_len = slice.len - mid;
+                if (@min(left_len, right_len) < slice.len / 8 or sp + 2 > stack.len) {
+                    sort_general_fn(ctx, slice);
+                    continue;
+                }
+                const left_r = Range{ .lo = cur.lo, .hi = cur.lo + mid, .est_disp = @max(@as(usize, 1), (cur.est_disp * left_len) / slice.len) };
+                const right_r = Range{ .lo = cur.lo + mid, .hi = cur.hi, .est_disp = @max(@as(usize, 1), (cur.est_disp * right_len) / slice.len) };
+                // Push larger half first so explicit stack depth stays strictly <= log2(N) < 64.
+                if (left_len >= right_len) {
+                    stack[sp] = left_r;
+                    stack[sp + 1] = right_r;
+                } else {
+                    stack[sp] = right_r;
+                    stack[sp + 1] = left_r;
+                }
+                sp += 2;
+            }
+            assert(sp == 0);
+        }
+
+        fn partitionHoareLess(slice: []T, pivot: T) usize {
+            assert(slice.len >= 2);
+            var i: usize = 0;
+            var j: usize = slice.len;
+            while (true) {
+                while (i < j and slice[i] < pivot) : (i += 1) {}
+                while (j > i and !(slice[j - 1] < pivot)) : (j -= 1) {}
+                if (i >= j) break;
+                j -= 1;
+                const tmp = slice[i];
+                slice[i] = slice[j];
+                slice[j] = tmp;
+                i += 1;
+            }
+            assert(i == j and i <= slice.len);
+            if (i > 0 and i < slice.len) assert(slice[0] < pivot and !(slice[slice.len - 1] < pivot));
+            return i;
+        }
+
+        fn cookKimExtractAndMerge(
+            data: []T,
+            scratch: []T,
+            ctx: anytype,
+            comptime sort_general_fn: anytype,
+        ) bool {
+            assert(data.len >= 32 and scratch.len >= 64);
+            const max_displaced = @min(scratch.len, @max(data.len / 10, @as(usize, 32)));
             var kept_len: usize = 1;
             var disp_len: usize = 0;
             var consec_drops: u32 = 0;
-
-            for (1..data.len) |r| {
-                const x = data[r];
-                if (!(x < data[kept_len - 1])) {
-                    data[kept_len] = x;
-                    kept_len += 1;
+            var r: usize = 1;
+            const Vec8 = @Vector(8, T);
+            while (r + 8 <= data.len) {
+                const cur_v: Vec8 = data[r..][0..8].*;
+                const prev_v: Vec8 = .{ data[kept_len - 1], cur_v[0], cur_v[1], cur_v[2], cur_v[3], cur_v[4], cur_v[5], cur_v[6] };
+                if (!@reduce(.Or, cur_v < prev_v)) {
+                    if (kept_len != r) data[kept_len..][0..8].* = cur_v;
+                    kept_len += 8;
+                    r += 8;
                     consec_drops = 0;
                     continue;
                 }
-                if (disp_len == max_displaced) {
-                    @memcpy(data[kept_len .. kept_len + disp_len], scratch[0..disp_len]);
-                    assert(kept_len + disp_len == r);
-                    return false;
+                const stop = r + 8;
+                while (r < stop) : (r += 1) {
+                    const x = data[r];
+                    if (!(x < data[kept_len - 1])) {
+                        if (kept_len != r) data[kept_len] = x;
+                        kept_len += 1;
+                        consec_drops = 0;
+                    } else if (disp_len == max_displaced or
+                        !handleCookKimDrop(data, scratch, x, &kept_len, &disp_len, &consec_drops, max_displaced))
+                    {
+                        @memcpy(data[kept_len .. kept_len + disp_len], scratch[0..disp_len]);
+                        return false;
+                    }
                 }
-                if (!handleCookKimDrop(data, scratch, x, &kept_len, &disp_len, &consec_drops, max_displaced)) {
+            }
+            while (r < data.len) : (r += 1) {
+                const x = data[r];
+                if (!(x < data[kept_len - 1])) {
+                    if (kept_len != r) data[kept_len] = x;
+                    kept_len += 1;
+                    consec_drops = 0;
+                } else if (disp_len == max_displaced or
+                    !handleCookKimDrop(data, scratch, x, &kept_len, &disp_len, &consec_drops, max_displaced))
+                {
                     @memcpy(data[kept_len .. kept_len + disp_len], scratch[0..disp_len]);
-                    assert(kept_len + disp_len == r + 1);
                     return false;
                 }
             }
             assert(kept_len + disp_len == data.len);
             if (disp_len == 0) return true;
+            if (@TypeOf(ctx) != void and disp_len >= 128) {
+                @memcpy(data[kept_len..data.len], scratch[0..disp_len]);
+                sort_general_fn(ctx, data[kept_len..data.len]);
+                mergeBufferedRight(data, kept_len, scratch);
+                return true;
+            }
             Small.iterativeIntroSort(scratch[0..disp_len]);
             mergeDisplacedBack(data, kept_len, scratch[0..disp_len]);
             return true;
@@ -611,10 +743,9 @@ pub fn RunOps(comptime T: type) type {
             return true;
         }
 
-        fn looksNearlySorted(data: []const T, scratch_cap: usize) bool {
+        fn probeOrderedDisplaced(data: []const T) ?usize {
             assert(data.len >= 128);
-            assert(scratch_cap >= 1024);
-            const probes: usize = @min(@as(usize, 256), data.len / 2);
+            const probes: usize = 64;
             const stride = (data.len - 1) / probes;
             assert(stride >= 1);
             var rng: u32 = 0x7A3D_9E11;
@@ -628,17 +759,14 @@ pub fn RunOps(comptime T: type) type {
                 if (k > 0) macro_descents += @intFromBool(cur_val < prev_val);
                 prev_val = cur_val;
             }
-            if (local_descents * 20 > probes or macro_descents * 20 > probes) return false;
-            // Ensure estimated displaced keys fit inside `scratch_cap` (avoids 100M bailout waste!).
-            const est_disp_num: u128 = @as(u128, data.len) * @as(u128, @max(local_descents, 1));
-            const cap_limit: u128 = @as(u128, scratch_cap) * @as(u128, probes);
-            return est_disp_num <= cap_limit * 2;
+            if (local_descents * 16 > probes or macro_descents * 16 > probes) return null;
+            return (data.len * @as(usize, @max(local_descents, 1))) / probes;
         }
 
         fn mergeDisplacedBack(data: []T, kept_len: usize, disp: []const T) void {
             assert(kept_len + disp.len == data.len);
             assert(disp.len > 0);
-            if (disp.len * 32 < kept_len) {
+            if (disp.len * 512 < kept_len) {
                 mergeGallopRight(data, disp, kept_len);
                 return;
             }

@@ -187,13 +187,13 @@ pub fn LeafFinishers(
         const PlacementOutcome = enum { sorted, retry_split };
 
         /// Single-pass L2-hot sparse placement with `overflow[n/32]` spill buffer and `noalias` drain.
-        /// Works from `n = 64` up to `placement_slots_max / 2` (`alpha <= 0.50`, staying inside 512 KiB).
+        /// Targets ~4x slots (up to 65,536 = 512 KiB L2-hot) so bell curves (normal/signednormal)
+        /// at 10K finish in one pass instead of overflowing.
         pub fn tryPlacementLeaf(data: []T, low: T, high: T, ls: LeafScratch) PlacementOutcome {
             assert(data.len >= 64);
-            const min_slots: usize = (data.len * 5 + 1) / 2;
             const needed_slots: usize = @min(
                 @as(usize, placement_slots_max),
-                std.math.ceilPowerOfTwoAssert(usize, @max(min_slots, 256)),
+                std.math.ceilPowerOfTwoAssert(usize, data.len * 4),
             );
             if (data.len * 2 > needed_slots) return .retry_split;
             const slot_count: u32 = @intCast(needed_slots);
