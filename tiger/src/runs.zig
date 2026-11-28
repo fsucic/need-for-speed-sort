@@ -360,22 +360,28 @@ pub fn RunOps(comptime T: type) type {
             Small.mergeBranchless(tail_a[0..ta_len], tmp[0..bi], data[0..di]);
         }
 
-        /// 8-key block-skip branch-predicted merge for skewed runs (8:1..512:1, e.g. tail1 & Cook-Kim):
-        /// skips 8-key sorted stretches in one compare + vectorized copy, avoiding binary-search mispredicts!
+        /// 8-key SIMD block-skip branch-predicted merge for skewed runs (6:1..512:1, e.g. tail10 & Cook-Kim):
+        /// skips 8-key sorted stretches in one compare + zero-overlap vector copy (no store-queue stalls!).
         fn mergeBranchyLeft(data: []T, tmp: []const T, mid: usize) void {
             assert(tmp.len == mid and mid < data.len);
+            mergeBranchyLeftNoAlias(data.ptr, data.len, tmp.ptr, mid);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        fn mergeBranchyLeftNoAlias(noalias data: [*]T, total_len: usize, noalias tmp: [*]const T, mid: usize) void {
+            assert(mid > 0 and mid < total_len);
             var a: usize = 0;
             var b: usize = mid;
             var dst: usize = 0;
-            while (a < mid and b < data.len) {
+            while (a < mid and b < total_len) {
                 const av = tmp[a];
-                while (b + 8 <= data.len and data[b + 7] < av) {
+                while (b + 8 <= total_len and data[b + 7] < av) {
                     const v: @Vector(8, T) = data[b..][0..8].*;
                     data[dst..][0..8].* = v;
                     dst += 8;
                     b += 8;
                 }
-                while (b < data.len and data[b] < av) {
+                while (b < total_len and data[b] < av) {
                     data[dst] = data[b];
                     dst += 1;
                     b += 1;
@@ -385,15 +391,22 @@ pub fn RunOps(comptime T: type) type {
                 a += 1;
             }
             if (a < mid) @memcpy(data[dst .. dst + (mid - a)], tmp[a..mid]);
-            assert(!(data[data.len - 1] < data[0]));
+            assert(!(data[total_len - 1] < data[0]));
         }
 
         fn mergeBranchyRight(data: []T, tmp: []const T, mid: usize) void {
             const right_len = tmp.len;
             assert(right_len > 0 and mid + right_len == data.len);
+            mergeBranchyRightNoAlias(data.ptr, mid, tmp.ptr, right_len);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        fn mergeBranchyRightNoAlias(noalias data: [*]T, mid: usize, noalias tmp: [*]const T, right_len: usize) void {
+            assert(mid > 0 and right_len > 0);
+            const total_len = mid + right_len;
             var a: usize = mid;
             var b: usize = right_len;
-            var dst: usize = data.len;
+            var dst: usize = total_len;
             while (a > 0 and b > 0) {
                 const bv = tmp[b - 1];
                 while (a >= 8 and bv < data[a - 8]) {
@@ -412,7 +425,7 @@ pub fn RunOps(comptime T: type) type {
                 data[dst] = bv;
             }
             if (b > 0) @memcpy(data[0..b], tmp[0..b]);
-            assert(!(data[data.len - 1] < data[0]));
+            assert(!(data[total_len - 1] < data[0]));
         }
 
         fn mergeBufferedLeft(data: []T, mid: usize, scratch: []T) void {
@@ -621,33 +634,36 @@ pub fn RunOps(comptime T: type) type {
             assert(scratch.len >= 1024);
             const est_disp = probeOrderedDisplaced(data) orelse return false;
             if (est_disp * 2 > scratch.len) return false;
-            return cookKimExtractAndMerge(data, scratch, {}, {});
+            return cookKimExtractAndMerge(data, scratch, 0, 0, {}, {}, {});
         }
 
-        /// Bounded-scratch near-sorted handler: runs 8-key SIMD Cook-Kim for low disorder (`breaks <= 8`)
-        /// or 1-key-lookahead scalar repair for moderate disorder (`nearlysorted5`), splitting via iterative
-        /// Hoare partitioning so even 100M nearly-sorted arrays finish inside 512 KiB scratch!
+        /// Bounded-scratch near-sorted handler keeping full 512 KiB `scratch` for large split chunks
+        /// while using Driftsort/Glidesort zero-copy inline sorting (`arXiv:2506.08261`) inside the
+        /// disjoint `[inline_base .. inline_base + inline_cap)` slice whenever displaced keys fit!
         pub fn tryNearlySortedSplit(
             data: []T,
             scratch: []T,
+            inline_base: usize,
+            inline_cap: usize,
             ctx: anytype,
             comptime sort_general_fn: anytype,
+            comptime sort_inline_fn: anytype,
         ) bool {
-            assert(data.len >= 128);
-            assert(scratch.len >= 1024);
+            assert(data.len >= 128 and scratch.len >= 1024);
+            assert(inline_base + inline_cap <= scratch.len);
             if (!looksNearlyOrdered(data)) return false;
             const breaks = refineOrderedBreaks(data);
             const target_chunk: usize = (@as(usize, scratch.len) * 192) / (1 + breaks);
             if (breaks <= 8) {
                 if (data.len <= target_chunk) {
-                    return cookKimExtractAndMerge(data, scratch, ctx, sort_general_fn);
+                    return cookKimExtractAndMerge(data, scratch, inline_base, inline_cap, ctx, sort_general_fn, sort_inline_fn);
                 }
-                splitOrderedIterative(true, data, scratch, target_chunk, ctx, sort_general_fn);
+                splitOrderedIterative(true, data, scratch, inline_base, inline_cap, target_chunk, ctx, sort_general_fn, sort_inline_fn);
             } else {
                 if (data.len <= target_chunk) {
-                    return cookKimScalarRepair(data, scratch, ctx, sort_general_fn);
+                    return cookKimScalarRepair(data, scratch, inline_base, inline_cap, ctx, sort_general_fn, sort_inline_fn);
                 }
-                splitOrderedIterative(false, data, scratch, target_chunk, ctx, sort_general_fn);
+                splitOrderedIterative(false, data, scratch, inline_base, inline_cap, target_chunk, ctx, sort_general_fn, sort_inline_fn);
             }
             assert(!(data[data.len - 1] < data[0]));
             return true;
@@ -669,9 +685,12 @@ pub fn RunOps(comptime T: type) type {
             comptime batched: bool,
             data: []T,
             scratch: []T,
+            inline_base: usize,
+            inline_cap: usize,
             target_chunk: usize,
             ctx: anytype,
             comptime sort_general_fn: anytype,
+            comptime sort_inline_fn: anytype,
         ) void {
             assert(data.len >= 128 and scratch.len >= 1024);
             const Range = struct { lo: usize, hi: usize };
@@ -688,9 +707,9 @@ pub fn RunOps(comptime T: type) type {
                 }
                 if (slice.len <= target_chunk or slice.len <= scratch.len) {
                     const ok = if (comptime batched)
-                        cookKimExtractAndMerge(slice, scratch, ctx, sort_general_fn)
+                        cookKimExtractAndMerge(slice, scratch, inline_base, inline_cap, ctx, sort_general_fn, sort_inline_fn)
                     else
-                        cookKimScalarRepair(slice, scratch, ctx, sort_general_fn);
+                        cookKimScalarRepair(slice, scratch, inline_base, inline_cap, ctx, sort_general_fn, sort_inline_fn);
                     if (!ok) sort_general_fn(ctx, slice);
                     continue;
                 }
@@ -707,7 +726,6 @@ pub fn RunOps(comptime T: type) type {
                 }
                 const left_r = Range{ .lo = cur.lo, .hi = cur.lo + mid };
                 const right_r = Range{ .lo = cur.lo + mid, .hi = cur.hi };
-                // Push larger half first so explicit stack depth stays strictly <= log2(N) < 64.
                 if (left_len >= right_len) {
                     stack[sp] = left_r;
                     stack[sp + 1] = right_r;
@@ -755,11 +773,16 @@ pub fn RunOps(comptime T: type) type {
         fn cookKimExtractAndMerge(
             data: []T,
             scratch: []T,
+            inline_base: usize,
+            inline_cap: usize,
             ctx: anytype,
             comptime sort_general_fn: anytype,
+            comptime sort_inline_fn: anytype,
         ) bool {
             assert(data.len >= 32 and scratch.len >= 64);
-            const max_displaced = @min(scratch.len, @max(data.len / 10, @as(usize, 32)));
+            const use_inline = (@TypeOf(ctx) != void) and inline_cap >= 1024 and data.len <= inline_cap * 10;
+            const out_buf = if (use_inline) scratch[inline_base .. inline_base + inline_cap] else scratch;
+            const max_displaced = @min(out_buf.len, @max(data.len / 10, @as(usize, 32)));
             var kept_len: usize = 1;
             var disp_len: usize = 0;
             var consec_drops: u32 = 0;
@@ -787,9 +810,9 @@ pub fn RunOps(comptime T: type) type {
                         kept_len += 1;
                         consec_drops = 0;
                     } else if (disp_len == max_displaced or
-                        !handleCookKimDrop(data, scratch, x, &kept_len, &disp_len, &consec_drops, max_displaced))
+                        !handleCookKimDrop(data, out_buf, x, &kept_len, &disp_len, &consec_drops, max_displaced))
                     {
-                        @memcpy(data[kept_len .. kept_len + disp_len], scratch[0..disp_len]);
+                        @memcpy(data[kept_len .. kept_len + disp_len], out_buf[0..disp_len]);
                         return false;
                     }
                 }
@@ -801,23 +824,54 @@ pub fn RunOps(comptime T: type) type {
                     kept_len += 1;
                     consec_drops = 0;
                 } else if (disp_len == max_displaced or
-                    !handleCookKimDrop(data, scratch, x, &kept_len, &disp_len, &consec_drops, max_displaced))
+                    !handleCookKimDrop(data, out_buf, x, &kept_len, &disp_len, &consec_drops, max_displaced))
                 {
-                    @memcpy(data[kept_len .. kept_len + disp_len], scratch[0..disp_len]);
+                    @memcpy(data[kept_len .. kept_len + disp_len], out_buf[0..disp_len]);
                     return false;
                 }
             }
             assert(kept_len + disp_len == data.len);
             if (disp_len == 0) return true;
-            if (@TypeOf(ctx) != void and disp_len >= 128) {
-                @memcpy(data[kept_len..data.len], scratch[0..disp_len]);
-                sort_general_fn(ctx, data[kept_len..data.len]);
-                mergeBufferedRight(data, kept_len, scratch);
-                return true;
-            }
-            Small.iterativeIntroSort(scratch[0..disp_len]);
-            mergeDisplacedBack(data, kept_len, scratch[0..disp_len]);
+            finishExtractedDisplaced(data, kept_len, disp_len, out_buf, scratch, inline_base, inline_cap, use_inline, ctx, sort_general_fn, sort_inline_fn);
             return true;
+        }
+
+        fn finishExtractedDisplaced(
+            data: []T,
+            kept_len: usize,
+            disp_len: usize,
+            out_buf: []T,
+            scratch: []T,
+            inline_base: usize,
+            inline_cap: usize,
+            use_inline: bool,
+            ctx: anytype,
+            comptime sort_general_fn: anytype,
+            comptime sort_inline_fn: anytype,
+        ) void {
+            assert(kept_len + disp_len == data.len and disp_len > 0);
+            if (@TypeOf(ctx) == void or disp_len < 128) {
+                Small.iterativeIntroSort(out_buf[0..disp_len]);
+                mergeDisplacedBack(data, kept_len, out_buf[0..disp_len]);
+                return;
+            }
+            if (use_inline) {
+                sort_inline_fn(ctx, out_buf[0..disp_len]);
+                mergeDisplacedBack(data, kept_len, out_buf[0..disp_len]);
+                return;
+            }
+            if (disp_len <= inline_cap) {
+                const inl = scratch[inline_base .. inline_base + disp_len];
+                @memcpy(inl, out_buf[0..disp_len]);
+                sort_inline_fn(ctx, inl);
+                mergeDisplacedBack(data, kept_len, inl);
+                return;
+            }
+            @memcpy(data[kept_len..data.len], out_buf[0..disp_len]);
+            sort_general_fn(ctx, data[kept_len..data.len]);
+            @memcpy(scratch[0..disp_len], data[kept_len..data.len]);
+            mergeDisplacedBack(data, kept_len, scratch[0..disp_len]);
+            assert(!(data[data.len - 1] < data[0]));
         }
 
         inline fn handleCookKimDrop(
@@ -868,28 +922,27 @@ pub fn RunOps(comptime T: type) type {
         }
 
         /// 1-key-lookahead Cook-Kim repair for moderate disorder (`nearlysorted5`, up to n/6 displaced).
-        /// Preserves exact multiset `data[0..kept] U scratch[0..disp] U data[r..n]` on every bailout.
+        /// Extracts directly into the disjoint upper scratch slice whenever `n <= 131,072` (zero copies!),
+        /// otherwise uses full 512 KiB scratch and merges via zero-overlap 8-key SIMD `mergeDisplacedBack`.
         fn cookKimScalarRepair(
             data: []T,
             scratch: []T,
+            inline_base: usize,
+            inline_cap: usize,
             ctx: anytype,
             comptime sort_general_fn: anytype,
+            comptime sort_inline_fn: anytype,
         ) bool {
             assert(data.len >= 32 and scratch.len >= 64);
-            const budget = @min(scratch.len, @max(data.len / 6, @as(usize, 32)));
-            const res = extractScalarNoAlias(data.ptr, data.len, scratch.ptr, budget);
+            const use_inline = (@TypeOf(ctx) != void) and inline_cap >= 1024 and data.len <= 131_072;
+            const out_buf = if (use_inline) scratch[inline_base .. inline_base + inline_cap] else scratch;
+            const budget = @min(out_buf.len, @max(data.len / 6, @as(usize, 32)));
+            const res = extractScalarNoAlias(data.ptr, data.len, out_buf.ptr, budget);
             if (!res.ok) return false;
             const kept_len = res.kept;
             const disp_len = data.len - kept_len;
             if (disp_len == 0) return true;
-            if (@TypeOf(ctx) != void and disp_len >= 128) {
-                @memcpy(data[kept_len..data.len], scratch[0..disp_len]);
-                sort_general_fn(ctx, data[kept_len..data.len]);
-                @memcpy(scratch[0..disp_len], data[kept_len..data.len]);
-            } else {
-                Small.iterativeIntroSort(scratch[0..disp_len]);
-            }
-            mergeScalarRightNoAlias(data.ptr, kept_len, scratch.ptr, disp_len);
+            finishExtractedDisplaced(data, kept_len, disp_len, out_buf, scratch, inline_base, inline_cap, use_inline, ctx, sort_general_fn, sort_inline_fn);
             assert(!(data[data.len - 1] < data[0]));
             return true;
         }
@@ -988,28 +1041,23 @@ pub fn RunOps(comptime T: type) type {
         fn mergeDisplacedBack(data: []T, kept_len: usize, disp: []const T) void {
             assert(kept_len + disp.len == data.len);
             assert(disp.len > 0);
+            if (kept_len == 0) {
+                @memcpy(data, disp);
+                return;
+            }
             if (disp.len * 512 < kept_len) {
                 mergeGallopRight(data, disp, kept_len);
                 return;
             }
             if (disp.len * 6 < kept_len) {
-                mergeBranchyRight(data, disp, kept_len);
+                mergeBranchyRightNoAlias(data.ptr, kept_len, disp.ptr, disp.len);
                 return;
             }
-            var a: usize = kept_len;
-            var b: usize = disp.len;
-            var dst: usize = data.len;
-            while (a > 0 and b > 0) {
-                dst -= 1;
-                const av = data[a - 1];
-                const bv = disp[b - 1];
-                const take_a = bv < av;
-                data[dst] = if (take_a) av else bv;
-                a -= @intFromBool(take_a);
-                b -= @intFromBool(!take_a);
+            if (kept_len >= 8 and disp.len >= 8) {
+                mergeBitonicRight(data.ptr, kept_len, disp.ptr, disp.len);
+                return;
             }
-            if (b > 0) @memcpy(data[0..b], disp[0..b]);
-            assert(!(data[data.len - 1] < data[0]));
+            mergeScalarRightNoAlias(data.ptr, kept_len, disp.ptr, disp.len);
         }
     };
 }

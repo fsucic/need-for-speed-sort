@@ -68,6 +68,10 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             dense_u16_counts: [262_144]u16,
         };
 
+        pub const inline_disp_base: usize = ((@sizeOf(LeafScratchMem) + @sizeOf(T) - 1) / @sizeOf(T) + 7) & ~@as(usize, 7);
+        pub const inline_disp_cap: usize = P.placement_slots_max - inline_disp_base;
+        pub const inline_place_cap: usize = P.placement_slots_max / 8;
+
         comptime {
             // Prove all disjoint scratch views fit inside `scratch_keys_count` for all type/geom configs!
             assert(@sizeOf(LeafScratchMem) <= @sizeOf([P.scratch_keys_count]T));
@@ -75,6 +79,12 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             assert(@sizeOf([65_536]u64) <= @sizeOf([P.scratch_keys_count]T));
             assert(@sizeOf([262_144]u16) <= @sizeOf([P.scratch_keys_count]T));
             assert(P.leaf_items_cap >= P.leaf_keys_max);
+            // Prove inline Cook-Kim displaced buffer is 100% disjoint from LeafScratchMem,
+            // placement_table[0..slots/2+64] (when len <= inline_place_cap), and placement_overflow!
+            assert(inline_disp_base * @sizeOf(T) >= @sizeOf(LeafScratchMem));
+            assert(inline_disp_cap >= 8192 and inline_disp_cap <= P.leaf_keys_max);
+            assert((P.placement_slots_max / 2) + P.placement_guard_slots <= inline_disp_base);
+            assert(inline_place_cap * 8 == P.placement_slots_max);
         }
 
         pub const GeneralState = extern struct {
@@ -160,12 +170,36 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 ws.assertCanariesIntact();
                 return;
             }
-            if (active.len >= 128 and Runs.tryNearlySortedSplit(active, &ws.body.general.scratch.full, ws, sortSubrangeEntry)) {
+            if (active.len >= 128 and Runs.tryNearlySortedSplit(
+                active,
+                &ws.body.general.scratch.full,
+                inline_disp_base,
+                inline_disp_cap,
+                ws,
+                sortSubrangeEntry,
+                sortInlineDispEntry,
+            )) {
                 ws.assertCanariesIntact();
                 return;
             }
             sortGeneral(active, ws);
             ws.assertCanariesIntact();
+        }
+
+        /// Zero-copy inline displaced-key sorter (Driftsort/Glidesort scratch sharing):
+        /// sorts `disp` directly inside `scratch[inline_disp_base..placement_slots_max]` using
+        /// the provably disjoint lower region `LeafScratchMem` + `placement_table[0..slots/2]`.
+        fn sortInlineDispEntry(ws: *Workspace, disp: []T) void {
+            assert(disp.len <= inline_disp_cap);
+            if (disp.len <= 64) {
+                Small.sortSmall(disp);
+                return;
+            }
+            const ex = scanExtrema(disp);
+            if (ex.lo != ex.hi) {
+                Leaves.finishLeaf(disp, ex.lo, ex.hi, makeLeafScratch(ws), disp.len <= inline_place_cap);
+            }
+            assert(!(disp[disp.len - 1] < disp[0]));
         }
 
         fn sortSubrangeEntry(ws: *Workspace, slice: []T) void {
