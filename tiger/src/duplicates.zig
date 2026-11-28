@@ -56,7 +56,8 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
         }
 
         /// Adaptive low-cardinality fast path: samples repeat density, picks tight L1/L2 table width,
-        /// counts with a 1-compare pre-seeded loop, sorts occupied indices, and expands counts in place.
+        /// counts with a 1-compare pre-seeded loop, sorts unique keys contiguously in `data[0..distinct]`
+        /// via BlockQuicksort + SIMD leaves, and expands backwards with zero extra RAM!
         pub fn tryCountRepeated(data: []T, ds: DupScratch) bool {
             assert(data.len >= 64);
             if (data.len < 1024 or data.len > std.math.maxInt(u32)) return false;
@@ -120,7 +121,7 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
             const ok = countPreseededLoop(data.ptr, data.len, keys_t, counts_t, occupied, shift, mask, max_distinct, &distinct);
             if (!ok) return false;
             assert(distinct >= 1 and distinct <= max_distinct);
-            emitSortedOccupied(data, keys_t, counts_t, occupied[0..distinct]);
+            emitSortedOccupied(data, keys_t, counts_t, occupied[0..distinct], shift, mask);
             assert(!(data[data.len - 1] < data[0]));
             return true;
         }
@@ -179,52 +180,65 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
             return h;
         }
 
+        /// Contiguous gather -> BlockQuicksort + SIMD small-sort on `data[0..distinct]` (eliminates
+        /// random L2 indirect-load misses!) -> backwards count lookup & `@memset` expansion.
         fn emitSortedOccupied(
             data: []T,
             keys_t: [*]const U,
             counts_t: [*]const u32,
-            occupied: []u32,
+            occupied: []const u32,
+            shift: u6,
+            mask: u32,
         ) void {
-            assert(occupied.len >= 1 and occupied.len <= max_sorted_keys);
-            sortOccupiedByKey(occupied, keys_t);
-            var out_idx: usize = 0;
-            for (occupied) |slot| {
-                const c: usize = counts_t[slot];
-                assert(c >= 1 and out_idx + c <= data.len);
-                const val = Ops.fromSortable(keys_t[slot]);
-                @memset(data[out_idx .. out_idx + c], val);
-                out_idx += c;
+            comptime assert(@sizeOf(U) == @sizeOf(T) and @alignOf(U) == @alignOf(T));
+            const distinct = occupied.len;
+            assert(distinct >= 1 and distinct <= max_sorted_keys and distinct <= data.len);
+            const u_buf: []U = @as([*]U, @ptrCast(data.ptr))[0..distinct];
+            for (occupied, 0..) |slot, i| u_buf[i] = keys_t[slot];
+            sortDistinctContiguous(u_buf);
+            var out_end: usize = data.len;
+            var i: usize = distinct;
+            while (i > 0) {
+                i -= 1;
+                const u = u_buf[i];
+                var h: u32 = @intCast(hash64(u) >> shift);
+                while (keys_t[h] != u) : (h = (h + 1) & mask) {}
+                const c: usize = counts_t[h];
+                assert(c >= 1 and out_end >= c and out_end - c >= i);
+                out_end -= c;
+                @memset(data[out_end .. out_end + c], Ops.fromSortable(u));
             }
-            assert(out_idx == data.len);
+            assert(out_end == 0);
         }
 
-        /// Zero-recursion iterative introsort (median-of-3 Hoare + insertion leaves + heapsort guard)
-        /// on occupied slot indices (`<= 16K` elements). Eliminates heapsort's random indirect-load misses.
-        fn sortOccupiedByKey(occupied: []u32, keys_t: [*]const U) void {
-            assert(occupied.len >= 1);
-            if (occupied.len <= 1) return;
+        /// Zero-recursion iterative BlockQuicksort + SIMD bitonic small-sort on contiguous unique `U` keys.
+        fn sortDistinctContiguous(keys_slice: []U) void {
+            const SmallU = SmallSort(U);
+            assert(keys_slice.len >= 1);
+            if (keys_slice.len <= 64) {
+                SmallU.sortSmall(keys_slice);
+                return;
+            }
             const Frame = struct { lo: usize, hi: usize, depth: u8 };
             var stack: [48]Frame = undefined;
             var sp: usize = 1;
-            const max_depth: u8 = @intCast(2 * (64 - @clz(occupied.len)));
-            stack[0] = .{ .lo = 0, .hi = occupied.len, .depth = max_depth };
+            const max_depth: u8 = @intCast(2 * (64 - @clz(keys_slice.len)));
+            stack[0] = .{ .lo = 0, .hi = keys_slice.len, .depth = max_depth };
             while (sp > 0) {
                 sp -= 1;
                 const f = stack[sp];
-                const len = f.hi - f.lo;
-                if (len <= 24) {
-                    insertionSortIdx(occupied[f.lo..f.hi], keys_t);
+                const slice = keys_slice[f.lo..f.hi];
+                if (slice.len <= 64) {
+                    SmallU.sortSmall(slice);
                     continue;
                 }
                 if (f.depth == 0 or sp + 2 > stack.len) {
-                    heapSortIdx(occupied[f.lo..f.hi], keys_t);
+                    SmallU.heapSort(slice);
                     continue;
                 }
-                const mid = partitionIdxMedian3(occupied[f.lo..f.hi], keys_t);
-                const left_len = mid;
-                const right_len = len - mid;
+                const mid = partitionDistinctBlock(slice);
                 const next_d = f.depth - 1;
-                if (left_len >= right_len) {
+                if (mid >= slice.len - mid) {
                     stack[sp] = .{ .lo = f.lo, .hi = f.lo + mid, .depth = next_d };
                     stack[sp + 1] = .{ .lo = f.lo + mid, .hi = f.hi, .depth = next_d };
                 } else {
@@ -233,32 +247,16 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
                 }
                 sp += 2;
             }
-            assert(keys_t[occupied[0]] <= keys_t[occupied[occupied.len - 1]]);
+            assert(keys_slice[0] <= keys_slice[keys_slice.len - 1]);
         }
 
-        fn insertionSortIdx(slice: []u32, keys_t: [*]const U) void {
-            assert(slice.len >= 1);
-            for (1..slice.len) |i| {
-                const slot = slice[i];
-                const key = keys_t[slot];
-                var j = i;
-                while (j > 0 and key < keys_t[slice[j - 1]]) : (j -= 1) {
-                    slice[j] = slice[j - 1];
-                }
-                slice[j] = slot;
-            }
-            assert(keys_t[slice[0]] <= keys_t[slice[slice.len - 1]]);
-        }
-
-        /// Branchless BlockQuicksort indirect partition (`arXiv:1604.06697`, B=32):
-        /// overlaps indirect `keys_t[slice[k]]` loads in OOO pipeline with zero branch mispredictions.
-        fn partitionIdxMedian3(slice: []u32, keys_t: [*]const U) usize {
-            assert(slice.len >= 3);
-            const a = keys_t[slice[0]];
-            const b = keys_t[slice[slice.len / 2]];
-            const c = keys_t[slice[slice.len - 1]];
+        fn partitionDistinctBlock(slice: []U) usize {
+            assert(slice.len >= 65);
+            const a = slice[0];
+            const b = slice[slice.len / 2];
+            const c = slice[slice.len - 1];
             const pivot = if (a < b) (if (b < c) b else if (a < c) c else a) else (if (a < c) a else if (b < c) c else b);
-            const B: usize = 32;
+            const B: usize = 64;
             var off_l: [B]u8 = undefined;
             var off_r: [B]u8 = undefined;
             var l: usize = 0;
@@ -272,24 +270,18 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
                     start_l = 0;
                     for (0..B) |k| {
                         off_l[num_l] = @intCast(k);
-                        num_l += @intFromBool(!(keys_t[slice[l + k]] < pivot));
+                        num_l += @intFromBool(!(slice[l + k] < pivot));
                     }
-                    if (num_l == 0) {
-                        l += B;
-                        continue;
-                    }
+                    if (num_l == 0) { l += B; continue; }
                 }
                 if (num_r == 0) {
                     start_r = 0;
                     const rb = r - B;
                     for (0..B) |k| {
                         off_r[num_r] = @intCast(k);
-                        num_r += @intFromBool(keys_t[slice[rb + k]] < pivot);
+                        num_r += @intFromBool(slice[rb + k] < pivot);
                     }
-                    if (num_r == 0) {
-                        r -= B;
-                        continue;
-                    }
+                    if (num_r == 0) { r -= B; continue; }
                 }
                 const swaps = @min(num_l, num_r);
                 const rb = r - B;
@@ -300,65 +292,22 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
                     slice[il] = slice[ir];
                     slice[ir] = tmp;
                 }
-                num_l -= swaps;
-                num_r -= swaps;
-                start_l += swaps;
-                start_r += swaps;
+                num_l -= swaps; num_r -= swaps; start_l += swaps; start_r += swaps;
                 if (num_l == 0) l += B;
                 if (num_r == 0) r -= B;
             }
             var i: usize = l;
             var j: usize = r;
             while (true) {
-                while (i < j and keys_t[slice[i]] < pivot) : (i += 1) {}
-                while (j > i and !(keys_t[slice[j - 1]] < pivot)) : (j -= 1) {}
+                while (i < j and slice[i] < pivot) : (i += 1) {}
+                while (j > i and !(slice[j - 1] < pivot)) : (j -= 1) {}
                 if (i >= j) break;
                 j -= 1;
-                const tmp = slice[i];
-                slice[i] = slice[j];
-                slice[j] = tmp;
+                const tmp = slice[i]; slice[i] = slice[j]; slice[j] = tmp;
                 i += 1;
             }
             assert(i >= 1 and i < slice.len);
             return i;
-        }
-
-        fn heapSortIdx(occupied: []u32, keys_t: [*]const U) void {
-            assert(occupied.len >= 2);
-            const n = occupied.len;
-            var i: usize = n / 2;
-            while (i > 0) {
-                i -= 1;
-                siftDownIdx(occupied, i, n, keys_t);
-            }
-            var end: usize = n;
-            while (end > 1) {
-                end -= 1;
-                const tmp = occupied[0];
-                occupied[0] = occupied[end];
-                occupied[end] = tmp;
-                siftDownIdx(occupied, 0, end, keys_t);
-            }
-            assert(keys_t[occupied[0]] <= keys_t[occupied[n - 1]]);
-        }
-
-        inline fn siftDownIdx(occupied: []u32, root_in: usize, limit: usize, keys_t: [*]const U) void {
-            assert(limit <= occupied.len);
-            assert(root_in < limit);
-            var root = root_in;
-            while (true) {
-                const left = root * 2 + 1;
-                if (left >= limit) break;
-                var best = root;
-                if (keys_t[occupied[best]] < keys_t[occupied[left]]) best = left;
-                const right = left + 1;
-                if (right < limit and keys_t[occupied[best]] < keys_t[occupied[right]]) best = right;
-                if (best == root) break;
-                const tmp = occupied[root];
-                occupied[root] = occupied[best];
-                occupied[best] = tmp;
-                root = best;
-            }
         }
     };
 }

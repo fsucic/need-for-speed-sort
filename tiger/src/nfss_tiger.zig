@@ -145,6 +145,8 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
         const SampleSummary = struct {
             core_lo: T,
             core_hi: T,
+            mode_val: T,
+            mode_count: u16,
             distinct_count: u32,
             has_extreme_tail: bool,
             is_skewed: bool,
@@ -446,6 +448,14 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
         fn startLargeSort(data: []T, sample: SampleSummary, ws: *Workspace) void {
             assert(data.len > P.leaf_keys_max);
             var sp: u32 = 0;
+            if (sample.mode_count >= 128 and sample.distinct_count >= 2 and
+                ((comptime !Ops.is_float) or sample.mode_val != 0.0))
+            {
+                peelEqualityBucket(data, sample.mode_val, ws, &sp);
+                if (sp > 0) drainWorkStack(data, ws, &sp);
+                assert(sp == 0);
+                return;
+            }
             if (sample.core_lo != sample.core_hi) {
                 pushWork(ws, &sp, .{
                     .start = 0,
@@ -471,6 +481,28 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             }
             drainWorkStack(data, ws, &sp);
             assert(sp == 0);
+        }
+
+        /// IPS4o/LearnedSort2.0 dominant-mode equality bucket extraction (`arXiv:2009.13569`):
+        /// peels a heavy-hitter key (>= 25% of input) into its final middle slot in one branchless pass.
+        fn peelEqualityBucket(data: []T, mode_val: T, ws: *Workspace, sp: *u32) void {
+            assert(data.len > P.leaf_keys_max and sp.* == 0);
+            const lt_end = partitionLeafCut(false, data, mode_val);
+            const eq_end = if (lt_end < data.len) lt_end + partitionLeafCut(true, data[lt_end..], mode_val) else data.len;
+            assert(lt_end <= eq_end and eq_end <= data.len);
+            if (lt_end > 64) {
+                const ex = scanExtrema(data[0..lt_end]);
+                if (ex.lo < ex.hi) pushWork(ws, sp, .{ .start = 0, .len = lt_end, .lo = ex.lo, .hi = ex.hi, .stagnant_passes = 0, .sampled = false, .skewed = false });
+            } else if (lt_end > 1) {
+                Small.sortSmall(data[0..lt_end]);
+            }
+            const gt_len = data.len - eq_end;
+            if (gt_len > 64) {
+                const ex = scanExtrema(data[eq_end..]);
+                if (ex.lo < ex.hi) pushWork(ws, sp, .{ .start = eq_end, .len = gt_len, .lo = ex.lo, .hi = ex.hi, .stagnant_passes = 0, .sampled = false, .skewed = false });
+            } else if (gt_len > 1) {
+                Small.sortSmall(data[eq_end..]);
+            }
         }
 
         fn drainWorkStack(data: []T, ws: *Workspace, sp: *u32) void {
@@ -749,13 +781,25 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 }
             }
             var distinct: u32 = 1;
+            var mode_val: T = sample[0];
+            var mode_count: u16 = 1;
+            var cur_run: u16 = 1;
             for (1..sample_n) |i| {
-                if (Ops.toSortable(sample[i]) != Ops.toSortable(sample[i - 1])) distinct += 1;
+                if (Ops.toSortable(sample[i]) != Ops.toSortable(sample[i - 1])) {
+                    distinct += 1;
+                    cur_run = 1;
+                } else {
+                    cur_run += 1;
+                    if (cur_run > mode_count) {
+                        mode_count = cur_run;
+                        mode_val = sample[i];
+                    }
+                }
             }
-            return pickCoreBounds(&sample, s_lo, s_hi, distinct);
+            return pickCoreBounds(&sample, s_lo, s_hi, distinct, mode_val, mode_count);
         }
 
-        fn pickCoreBounds(sample: *const [512]T, s_lo: T, s_hi: T, distinct: u32) SampleSummary {
+        fn pickCoreBounds(sample: *const [512]T, s_lo: T, s_hi: T, distinct: u32, mode_val: T, mode_count: u16) SampleSummary {
             assert(distinct >= 1 and distinct <= 512);
             assert(!(s_hi < s_lo));
             const inner_lo = sample[64];
@@ -777,7 +821,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 else
                     s_hi;
                 const skewed = isSampleSkewed(sample, c_lo, c_hi, distinct);
-                return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi, .is_skewed = skewed };
+                return .{ .core_lo = c_lo, .core_hi = c_hi, .mode_val = mode_val, .mode_count = mode_count, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi, .is_skewed = skewed };
             }
             const spread = Ops.distance(inner_hi, inner_lo);
             const has_lo = spread > 0 and s_lo < inner_lo and Ops.distance(inner_lo, s_lo) / 4 > spread;
@@ -786,7 +830,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             const c_lo = if (has_lo) @max(s_lo, Ops.fromSortable(Ops.toSortable(inner_lo) -| pad)) else s_lo;
             const c_hi = if (has_hi) @min(s_hi, Ops.fromSortable(Ops.toSortable(inner_hi) +| pad)) else s_hi;
             const skewed = isSampleSkewed(sample, c_lo, c_hi, distinct);
-            return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi, .is_skewed = skewed };
+            return .{ .core_lo = c_lo, .core_hi = c_hi, .mode_val = mode_val, .mode_count = mode_count, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi, .is_skewed = skewed };
         }
 
         /// Detects severe density skew (>= 16.7% = 10.7x average in a single 1/64th bucket: OSM 37% / lognormal)

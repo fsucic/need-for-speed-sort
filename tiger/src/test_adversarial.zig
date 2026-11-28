@@ -428,6 +428,63 @@ fn testOffGridAndFableRegressions() void {
     _ = c.printf("PASS [6] Fable off-grid cliffs + clustered u32 + dense u16 overflow + leaf outlier peel edges\n");
 }
 
+/// 7. Round 6 Zipfian / heavy-hitter equality-bucket + L1D leaf-dup hash-count + f64 -0.0/+0.0 duplicates.
+fn testHeavyHitterAndLeafDups() void {
+    const S64 = nfss.Sorter(u64, nfss.CacheGeometry.apple_silicon);
+    const SF64 = nfss.Sorter(f64, nfss.CacheGeometry.apple_silicon);
+    const ws64: *S64.Workspace = @ptrCast(@alignCast(c.aligned_alloc(128, (@sizeOf(S64.Workspace) + 127) & ~@as(usize, 127)).?));
+    const wsf: *SF64.Workspace = @ptrCast(@alignCast(c.aligned_alloc(128, (@sizeOf(SF64.Workspace) + 127) & ~@as(usize, 127)).?));
+    defer c.free(ws64);
+    defer c.free(wsf);
+    ws64.initCanaries();
+    wsf.initCanaries();
+
+    const n: usize = 100_000;
+    const d64 = @as([*]u64, @ptrCast(@alignCast(c.aligned_alloc(128, n * 8).?)))[0..n];
+    const o64 = @as([*]u64, @ptrCast(@alignCast(c.aligned_alloc(128, n * 8).?)))[0..n];
+    defer c.free(d64.ptr);
+    defer c.free(o64.ptr);
+
+    // Case A: 50% dominant heavy-hitter mode (0x5555...) + 50% 64-bit random unique keys (triggers peelEqualityBucket)
+    var s: u64 = 0x1234_5678_9ABC_DEF0;
+    for (0..n) |i| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        d64[i] = if ((i & 1) == 0) 0x5555_5555_5555_5555 else s;
+    }
+    @memcpy(o64, d64);
+    S64.sortWithWorkspace(d64, ws64);
+    checkExact(u64, o64, d64);
+
+    // Case B: dup10000-style (10,000 distinct 64-bit keys across 100,000 elements -> triggers tryLeafDupCount)
+    for (0..n) |i| {
+        s = s *% 6364136223846793005 +% 1;
+        const k = (s % 10_000) *% 0x9E37_79B9_7F4A_7C15;
+        d64[i] = k;
+    }
+    @memcpy(o64, d64);
+    S64.sortWithWorkspace(d64, ws64);
+    checkExact(u64, o64, d64);
+
+    // Case C: f64 mixed -0.0 / +0.0 / heavy-hitter 42.5 / unique floats
+    const df = @as([*]f64, @ptrCast(@alignCast(c.aligned_alloc(128, n * 8).?)))[0..n];
+    const of = @as([*]f64, @ptrCast(@alignCast(c.aligned_alloc(128, n * 8).?)))[0..n];
+    defer c.free(df.ptr);
+    defer c.free(of.ptr);
+    for (0..n) |i| {
+        s = s *% 6364136223846793005 +% 1;
+        df[i] = switch (i % 5) {
+            0, 1 => 42.5,
+            2 => -0.0,
+            3 => 0.0,
+            else => @as(f64, @floatFromInt(@as(i64, @bitCast(s)) >> 20)) * 0.001,
+        };
+    }
+    @memcpy(of, df);
+    SF64.sortWithWorkspace(df, wsf);
+    checkExact(f64, of, df);
+    _ = c.printf("PASS [7] Zipfian equality-bucket peel + L1D leaf dup-count + f64 -0.0/+0.0 heavy hitters\n");
+}
+
 pub fn main() void {
     _ = c.printf("=== Permanent Adversarial Regression Suite (Astra xhigh + Fable xhigh) ===\n");
     testMixedTypeCAbi();
@@ -436,5 +493,6 @@ pub fn main() void {
     testFloatChildBoundsEnclosure();
     testStackPressureSamplersAndRuns();
     testOffGridAndFableRegressions();
+    testHeavyHitterAndLeafDups();
     _ = c.printf("=== ALL ADVERSARIAL REGRESSIONS PASSED ===\n");
 }

@@ -822,6 +822,146 @@ pub fn LeafFinishers(
             assert(pos == 0 or !(value < data[pos - 1]));
         }
 
+        /// L1D-hot leaf duplicate hash counter (`SquareSort` / equality buckets, <= 40 KiB in LeafScratch):
+        /// invoked ONLY when `tryFastLeafFinishers` returns false on `n >= 256` (0 overhead on unique keys!).
+        fn tryLeafDupCount(data: []T, ls: LeafScratch) bool {
+            assert(data.len >= 256 and data.len <= std.math.maxInt(u16) and ls.leaf_items.len >= 4096);
+            const U = Ops.Unsigned;
+            const keys_t: [*]U = @ptrCast(ls.leaf_items.ptr);
+            const counts_t: [*]u16 = ls.digit_lo;
+            const occupied: [*]u16 = ls.digit_hi;
+            // Fast 64-key repeat probe (~60 ns): reliably detects ~150+ distinct duplicates per leaf
+            // while immediately rejecting unique skewed leaves (OSM/clustered).
+            @memset(counts_t[0..128], 0);
+            const stride = data.len / 64;
+            var repeats: u32 = 0;
+            for (0..64) |i| {
+                const u = Ops.toSortable(data[i * stride]);
+                const h: usize = @intCast(leafHash64(u) >> 57);
+                repeats += @intFromBool(counts_t[h] != 0 and keys_t[h] == u);
+                keys_t[h] = u;
+                counts_t[h] = 1;
+            }
+            if (repeats < 3) return false;
+            const est_slots: u32 = (3 * 64 * 63) / repeats;
+            const raw_bits: u32 = if (est_slots == 0) 8 else @intCast(32 - @as(u32, @clz(est_slots)));
+            const bits: u5 = @intCast(@min(@max(raw_bits, 8), 12));
+            const bins: u32 = @as(u32, 1) << bits;
+            const max_dist: u32 = bins / 2;
+            const first_u = Ops.toSortable(data[0]);
+            @memset(keys_t[0..bins], first_u);
+            @memset(counts_t[0..bins], 0);
+            const shift: u6 = @intCast(64 - @as(u32, bits));
+            const first_h: u16 = @intCast(leafHash64(first_u) >> shift);
+            occupied[0] = first_h;
+            var distinct: u32 = 1;
+            if (!countLeafDupLoop(data.ptr, data.len, keys_t, counts_t, occupied, shift, bins - 1, max_dist, &distinct)) {
+                return false;
+            }
+            sortLeafOccupied(occupied[0..distinct], keys_t);
+            var out: usize = 0;
+            for (occupied[0..distinct]) |slot| {
+                const c: usize = counts_t[slot];
+                assert(c >= 1 and out + c <= data.len);
+                @memset(data[out .. out + c], Ops.fromSortable(keys_t[slot]));
+                out += c;
+            }
+            assert(out == data.len and !(data[data.len - 1] < data[0]));
+            return true;
+        }
+
+        inline fn leafHash64(u: Ops.Unsigned) u64 {
+            const h: u64 = @intCast(u);
+            return (h ^ (h >> 33)) *% 0x9E37_79B9_7F4A_7C15;
+        }
+
+        fn countLeafDupLoop(
+            noalias src: [*]const T,
+            n: usize,
+            noalias keys_t: [*]Ops.Unsigned,
+            noalias counts_t: [*]u16,
+            noalias occupied: [*]u16,
+            shift: u6,
+            mask: u32,
+            max_dist: u32,
+            distinct: *u32,
+        ) bool {
+            assert(n >= 256 and distinct.* == 1);
+            for (0..n) |i| {
+                const u = Ops.toSortable(src[i]);
+                var h: u32 = @intCast(leafHash64(u) >> shift);
+                if (keys_t[h] != u) {
+                    @branchHint(.unlikely);
+                    var probes: u32 = 0;
+                    while (counts_t[h] != 0 and keys_t[h] != u) {
+                        probes += 1;
+                        if (probes == 32) return false;
+                        h = (h + 1) & mask;
+                    }
+                    if (counts_t[h] == 0) {
+                        if (distinct.* == max_dist) return false;
+                        occupied[distinct.*] = @intCast(h);
+                        distinct.* += 1;
+                        keys_t[h] = u;
+                    }
+                }
+                counts_t[h] += 1;
+            }
+            assert(distinct.* >= 1 and distinct.* <= max_dist);
+            return true;
+        }
+
+        fn sortLeafOccupied(occupied: []u16, keys_t: [*]const Ops.Unsigned) void {
+            assert(occupied.len >= 1 and occupied.len <= 2048);
+            if (occupied.len <= 1) return;
+            const Frame = struct { lo: usize, hi: usize };
+            var stack: [32]Frame = undefined;
+            var sp: usize = 1;
+            stack[0] = .{ .lo = 0, .hi = occupied.len };
+            while (sp > 0) {
+                sp -= 1;
+                const f = stack[sp];
+                const sl = occupied[f.lo..f.hi];
+                if (sl.len <= 20) {
+                    for (1..sl.len) |i| {
+                        const slot = sl[i];
+                        const key = keys_t[slot];
+                        var j = i;
+                        while (j > 0 and key < keys_t[sl[j - 1]]) : (j -= 1) sl[j] = sl[j - 1];
+                        sl[j] = slot;
+                    }
+                    continue;
+                }
+                const a = keys_t[sl[0]];
+                const b = keys_t[sl[sl.len / 2]];
+                const c = keys_t[sl[sl.len - 1]];
+                const piv = if (a < b) (if (b < c) b else if (a < c) c else a) else (if (a < c) a else if (b < c) c else b);
+                var i: usize = 0;
+                var j: usize = sl.len;
+                while (true) {
+                    while (keys_t[sl[i]] < piv) : (i += 1) {}
+                    j -= 1;
+                    while (piv < keys_t[sl[j]]) : (j -= 1) {}
+                    if (i >= j) break;
+                    const tmp = sl[i];
+                    sl[i] = sl[j];
+                    sl[j] = tmp;
+                    i += 1;
+                }
+                const split = j + 1;
+                assert(split >= 1 and split < sl.len);
+                if (split >= sl.len - split) {
+                    stack[sp] = .{ .lo = f.lo, .hi = f.lo + split };
+                    stack[sp + 1] = .{ .lo = f.lo + split, .hi = f.hi };
+                } else {
+                    stack[sp] = .{ .lo = f.lo + split, .hi = f.hi };
+                    stack[sp + 1] = .{ .lo = f.lo, .hi = f.lo + split };
+                }
+                sp += 2;
+            }
+            assert(keys_t[occupied[0]] <= keys_t[occupied[occupied.len - 1]]);
+        }
+
         /// Main zero-recursion, zero-stack-frame L2->L1D leaf finisher (uses `ls.leaf_stack`).
         pub fn finishLeaf(data: []T, low: T, high: T, ls: LeafScratch, allow_placement: bool) void {
             assert(data.len <= ls.leaf_items.len and data.len <= std.math.maxInt(u16));
@@ -842,6 +982,7 @@ pub fn LeafFinishers(
                 if ((f.lo == f.hi and ((comptime !Ops.is_float) or isHomogeneous(sl))) or isHomogeneous(sl)) continue;
                 const use_place = allow_placement or f.passes > 0;
                 if (tryFastLeafFinishers(sl, f.lo, f.hi, ls, use_place)) continue;
+                if (sl.len >= 256 and tryLeafDupCount(sl, ls)) continue;
                 var cur_lo = f.lo;
                 var cur_hi = f.hi;
                 if (sl.len >= 256 and allow_placement) {
