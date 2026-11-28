@@ -198,10 +198,84 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
             assert(out_idx == data.len);
         }
 
-        /// Zero-recursion iterative heapsort/insertion hybrid on occupied slot indices (<= 16K elements).
+        /// Zero-recursion iterative introsort (median-of-3 Hoare + insertion leaves + heapsort guard)
+        /// on occupied slot indices (`<= 16K` elements). Eliminates heapsort's random indirect-load misses.
         fn sortOccupiedByKey(occupied: []u32, keys_t: [*]const U) void {
             assert(occupied.len >= 1);
             if (occupied.len <= 1) return;
+            const Frame = struct { lo: usize, hi: usize, depth: u8 };
+            var stack: [48]Frame = undefined;
+            var sp: usize = 1;
+            const max_depth: u8 = @intCast(2 * (64 - @clz(occupied.len)));
+            stack[0] = .{ .lo = 0, .hi = occupied.len, .depth = max_depth };
+            while (sp > 0) {
+                sp -= 1;
+                const f = stack[sp];
+                const len = f.hi - f.lo;
+                if (len <= 24) {
+                    insertionSortIdx(occupied[f.lo..f.hi], keys_t);
+                    continue;
+                }
+                if (f.depth == 0 or sp + 2 > stack.len) {
+                    heapSortIdx(occupied[f.lo..f.hi], keys_t);
+                    continue;
+                }
+                const mid = partitionIdxMedian3(occupied[f.lo..f.hi], keys_t);
+                const left_len = mid;
+                const right_len = len - mid;
+                const next_d = f.depth - 1;
+                if (left_len >= right_len) {
+                    stack[sp] = .{ .lo = f.lo, .hi = f.lo + mid, .depth = next_d };
+                    stack[sp + 1] = .{ .lo = f.lo + mid, .hi = f.hi, .depth = next_d };
+                } else {
+                    stack[sp] = .{ .lo = f.lo + mid, .hi = f.hi, .depth = next_d };
+                    stack[sp + 1] = .{ .lo = f.lo, .hi = f.lo + mid, .depth = next_d };
+                }
+                sp += 2;
+            }
+            assert(keys_t[occupied[0]] <= keys_t[occupied[occupied.len - 1]]);
+        }
+
+        fn insertionSortIdx(slice: []u32, keys_t: [*]const U) void {
+            assert(slice.len >= 1);
+            for (1..slice.len) |i| {
+                const slot = slice[i];
+                const key = keys_t[slot];
+                var j = i;
+                while (j > 0 and key < keys_t[slice[j - 1]]) : (j -= 1) {
+                    slice[j] = slice[j - 1];
+                }
+                slice[j] = slot;
+            }
+            assert(keys_t[slice[0]] <= keys_t[slice[slice.len - 1]]);
+        }
+
+        fn partitionIdxMedian3(slice: []u32, keys_t: [*]const U) usize {
+            assert(slice.len >= 3);
+            const a = keys_t[slice[0]];
+            const b = keys_t[slice[slice.len / 2]];
+            const c = keys_t[slice[slice.len - 1]];
+            const pivot = if (a < b) (if (b < c) b else if (a < c) c else a) else (if (a < c) a else if (b < c) c else b);
+            var i: usize = 0;
+            var j: usize = slice.len;
+            while (true) {
+                while (keys_t[slice[i]] < pivot) : (i += 1) {}
+                j -= 1;
+                while (pivot < keys_t[slice[j]]) : (j -= 1) {}
+                if (i >= j) {
+                    const split = j + 1;
+                    assert(split >= 1 and split < slice.len);
+                    return split;
+                }
+                const tmp = slice[i];
+                slice[i] = slice[j];
+                slice[j] = tmp;
+                i += 1;
+            }
+        }
+
+        fn heapSortIdx(occupied: []u32, keys_t: [*]const U) void {
+            assert(occupied.len >= 2);
             const n = occupied.len;
             var i: usize = n / 2;
             while (i > 0) {
