@@ -359,7 +359,48 @@ fn testOffGridAndFableRegressions() void {
     @memcpy(o32, d32);
     S32.sortWithWorkspace(d32, ws32);
     checkExact(u32, o32, d32);
-    _ = c.printf("PASS [6] Fable off-grid cliffs (104K..200K sosd_dense) + clustered u32\n");
+    // Dense u16 non-leaf counting boundary: 65535 (fits u16), 65536 (exact overflow), 65537 (overflow) + i64 extrema
+    for ([_]usize{ 65_535, 65_536, 65_537 }) |dup_cnt| {
+        const dn: usize = dup_cnt + 20_000;
+        const raw_d = c.aligned_alloc(128, ((dn * 8) + 127) & ~@as(usize, 127)).?;
+        const orig_d = c.aligned_alloc(128, ((dn * 8) + 127) & ~@as(usize, 127)).?;
+        defer c.free(raw_d);
+        defer c.free(orig_d);
+        const du = @as([*]u64, @ptrCast(@alignCast(raw_d)))[0..dn];
+        const ou = @as([*]u64, @ptrCast(@alignCast(orig_d)))[0..dn];
+        for (0..dup_cnt) |i| du[i] = 1_000_050_000;
+        for (dup_cnt..dn) |i| {
+            prng +%= 0x9e3779b97f4a7c15;
+            du[i] = 1_000_000_000 + (prng % 150_000);
+        }
+        du[dn - 2] = 1_000_000_000;
+        du[dn - 1] = 1_000_149_999;
+        @memcpy(ou, du);
+        S64.sortWithWorkspace(du, ws64);
+        checkExact(u64, ou, du);
+    }
+    {
+        const SI64 = nfss.Sorter(i64, nfss.CacheGeometry.apple_silicon);
+        const wsi_raw = c.aligned_alloc(128, (@sizeOf(SI64.Workspace) + 127) & ~@as(usize, 127)).?;
+        defer c.free(wsi_raw);
+        const wsi: *SI64.Workspace = @ptrCast(@alignCast(wsi_raw));
+        wsi.initCanaries();
+        const dn: usize = 90_000;
+        const raw_i = c.aligned_alloc(128, dn * 8).?;
+        const orig_i = c.aligned_alloc(128, dn * 8).?;
+        defer c.free(raw_i);
+        defer c.free(orig_i);
+        const di = @as([*]i64, @ptrCast(@alignCast(raw_i)))[0..dn];
+        const oi = @as([*]i64, @ptrCast(@alignCast(orig_i)))[0..dn];
+        for (0..dn) |i| {
+            prng +%= 0x9e3779b97f4a7c15;
+            di[i] = std.math.minInt(i64) + @as(i64, @intCast(prng % 180_000));
+        }
+        @memcpy(oi, di);
+        SI64.sortWithWorkspace(di, wsi);
+        checkExact(i64, oi, di);
+    }
+    _ = c.printf("PASS [6] Fable off-grid cliffs (104K..200K sosd_dense) + clustered u32 + dense u16 65535/65536/65537 overflow\n");
 }
 
 pub fn main() void {

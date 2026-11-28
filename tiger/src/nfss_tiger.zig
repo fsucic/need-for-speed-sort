@@ -65,6 +65,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             leaf: LeafScratchMem,
             dup: DupScratchMem,
             wide_counts: [65_536]u64,
+            dense_u16_counts: [262_144]u16,
         };
 
         comptime {
@@ -72,6 +73,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             assert(@sizeOf(LeafScratchMem) <= @sizeOf([P.scratch_keys_count]T));
             assert(@sizeOf(DupScratchMem) <= @sizeOf([P.scratch_keys_count]T));
             assert(@sizeOf([65_536]u64) <= @sizeOf([P.scratch_keys_count]T));
+            assert(@sizeOf([262_144]u16) <= @sizeOf([P.scratch_keys_count]T));
             assert(P.leaf_items_cap >= P.leaf_keys_max);
         }
 
@@ -169,27 +171,81 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             assert(!(data[data.len - 1] < data[0]));
         }
 
-        /// Direct 4x-unrolled linear counting sort for dense non-leaf integer buckets (`span < 65,536`).
+        /// Direct linear counting sort for dense non-leaf integer buckets:
+        /// `span < 65,536` uses overflow-free u64 counts; `span < 262,144` overlays a 512 KiB u16
+        /// histogram inside `ScratchMem` with safe pre-emit overflow bailout (eliminates wiki 100M 2nd scatter!).
         fn tryNonLeafDenseCount(slice: []T, lo: T, hi: T, ws: *Workspace) bool {
             assert(slice.len > P.leaf_keys_max);
             if (comptime Ops.is_float) return false;
             const span = Ops.distance(hi, lo);
-            if (span >= 65_536 or span >= slice.len) return false;
-            const bins: usize = @intCast(span + 1);
-            const counts = ws.scratch.wide_counts[0..bins];
-            @memset(counts, 0);
-            countWide4xNoAlias(slice.ptr, slice.len, lo, counts.ptr);
+            if (span < 65_536 and span < slice.len) {
+                const bins: usize = @intCast(span + 1);
+                const counts = ws.scratch.wide_counts[0..bins];
+                @memset(counts, 0);
+                countWide4xNoAlias(slice.ptr, slice.len, lo, counts.ptr);
+                emitDenseCounts(u64, slice, lo, counts);
+                return true;
+            }
+            if (span < 262_144 and span < slice.len * 3) {
+                const bins: usize = @intCast(span + 1);
+                const counts = ws.scratch.dense_u16_counts[0..bins];
+                @memset(counts, 0);
+                if (!countDenseU16NoAlias(slice.ptr, slice.len, lo, counts.ptr)) return false;
+                emitDenseCounts(u16, slice, lo, counts);
+                return true;
+            }
+            return false;
+        }
+
+        fn emitDenseCounts(comptime C: type, slice: []T, lo: T, counts: []const C) void {
+            assert(counts.len >= 1 and slice.len > 0);
+            const lo_u: Ops.Unsigned = @bitCast(lo);
             var out: usize = 0;
-            for (0..bins) |b| {
+            const safe_end: usize = if (slice.len >= 2) slice.len - 2 else 0;
+            var b: usize = 0;
+            while (b < counts.len and out <= safe_end) : (b += 1) {
                 const c: usize = @intCast(counts[b]);
-                if (c > 0) {
-                    const val = Ops.addOffset(lo, @intCast(b));
+                const val: T = @bitCast(lo_u +% @as(Ops.Unsigned, @intCast(b)));
+                slice[out] = val;
+                slice[out + 1] = val;
+                if (c > 2) {
+                    @branchHint(.unlikely);
+                    @memset(slice[out + 2 .. out + c], val);
+                }
+                out += c;
+            }
+            while (b < counts.len) : (b += 1) {
+                const c: usize = @intCast(counts[b]);
+                if (c != 0) {
+                    const val: T = @bitCast(lo_u +% @as(Ops.Unsigned, @intCast(b)));
                     @memset(slice[out .. out + c], val);
                     out += c;
                 }
             }
             assert(out == slice.len and !(slice[slice.len - 1] < slice[0]));
-            return true;
+        }
+
+        fn countDenseU16NoAlias(noalias src: [*]const T, n: usize, lo: T, noalias counts: [*]u16) bool {
+            assert(n >= 4);
+            const lo_u: Ops.Unsigned = @bitCast(lo);
+            var i: usize = 0;
+            var ovf: u16 = 0;
+            while (i + 4 <= n) : (i += 4) {
+                inline for (0..4) |k| {
+                    const idx: usize = @intCast(@as(Ops.Unsigned, @bitCast(src[i + k])) -% lo_u);
+                    const c = counts[idx];
+                    ovf |= @intFromBool(c == std.math.maxInt(u16));
+                    counts[idx] = c +% 1;
+                }
+            }
+            while (i < n) : (i += 1) {
+                const idx: usize = @intCast(@as(Ops.Unsigned, @bitCast(src[i])) -% lo_u);
+                const c = counts[idx];
+                ovf |= @intFromBool(c == std.math.maxInt(u16));
+                counts[idx] = c +% 1;
+            }
+            assert(i == n);
+            return ovf == 0;
         }
 
         fn countWide4xNoAlias(noalias src: [*]const T, n: usize, lo: T, noalias counts: [*]u64) void {
