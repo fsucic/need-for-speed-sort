@@ -543,8 +543,8 @@ pub fn LeafFinishers(
             return true;
         }
 
-        /// Linear value-space placement for floats, storing order-preserving unsigned bits in `slots`
-        /// so the 3-register drain runs at integer `cmp/csel` speed, with `overflow` spill merge.
+        /// Linear value-space placement for floats, placing and draining native `f64` bit patterns
+        /// directly (zero sortable-int encode/decode pass, preserves exact -0.0/+0.0 bit multiset).
         fn runPlacementFloat(
             data: []T,
             low: T,
@@ -557,16 +557,21 @@ pub fn LeafFinishers(
             const iv = Iv.init(low, high, slot_count);
             if (!iv.use_linear_float) return .retry_split;
             const bitmap = ls.bitmap[0..word_count];
-            const u_slots: [*]Ops.Unsigned = @ptrCast(ls.items.ptr);
-            const u_ovf: [*]Ops.Unsigned = @ptrCast(ls.overflow.ptr);
             @memset(bitmap, 0);
             const max_spill = @min(ls.overflow.len, data.len / 32);
-            const spill_count = scatterPlacementFloatNoAlias(data.ptr, data.len, iv, u_slots, bitmap.ptr, u_ovf, max_spill) orelse return .retry_split;
+            const spill_count = scatterPlacementFloatNoAlias(
+                data.ptr,
+                data.len,
+                iv,
+                ls.items.ptr,
+                bitmap.ptr,
+                ls.overflow.ptr,
+                max_spill,
+            ) orelse return .retry_split;
             const placed = data.len - spill_count;
             assert(placed >= 3 and bitmapPopcount(bitmap) == placed);
-            drainPlacementCarryFloatNoAlias(data.ptr, placed, u_slots, bitmap.ptr, word_count);
+            drainPlacementCarryNoAlias(data.ptr, placed, ls.items.ptr, bitmap.ptr, word_count);
             if (spill_count > 0) {
-                for (0..spill_count) |k| ls.overflow[k] = Ops.fromSortable(u_ovf[k]);
                 mergeOverflowRight(data, placed, ls.overflow[0..spill_count]);
             }
             assert(!(data[data.len - 1] < data[0]));
@@ -577,9 +582,9 @@ pub fn LeafFinishers(
             noalias data: [*]const T,
             n: usize,
             iv: Iv,
-            noalias u_slots: [*]Ops.Unsigned,
+            noalias slots: [*]T,
             noalias bitmap: [*]u64,
-            noalias u_ovf: [*]Ops.Unsigned,
+            noalias overflow: [*]T,
             max_spill: usize,
         ) ?usize {
             assert(n >= 4);
@@ -587,7 +592,7 @@ pub fn LeafFinishers(
             if (comptime builtin.cpu.arch == .x86_64) {
                 for (0..n) |i| {
                     const x = data[i];
-                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x), iv.classify(x), u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(T, x, iv.classify(x), slots, bitmap, overflow, &spilled, max_spill)) return null;
                 }
             } else {
                 const q: usize = n / 4;
@@ -600,15 +605,15 @@ pub fn LeafFinishers(
                     const b1: usize = iv.classify(x1);
                     const b2: usize = iv.classify(x2);
                     const b3: usize = iv.classify(x3);
-                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x0), b0, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
-                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x1), b1, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
-                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x2), b2, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
-                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x3), b3, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(T, x0, b0, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(T, x1, b1, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(T, x2, b2, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(T, x3, b3, slots, bitmap, overflow, &spilled, max_spill)) return null;
                 }
                 var i: usize = q * 4;
                 while (i < n) : (i += 1) {
                     const x = data[i];
-                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x), iv.classify(x), u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(T, x, iv.classify(x), slots, bitmap, overflow, &spilled, max_spill)) return null;
                 }
             }
             assert(spilled <= max_spill);
@@ -754,61 +759,6 @@ pub fn LeafFinishers(
             data[out + 1] = p2;
             data[out + 2] = p1;
             assert(out + 3 == placed);
-        }
-
-        /// Seeded 1-register carry-max integer drain for floats stored as sortable unsigned words.
-        fn drainPlacementCarryFloatNoAlias(
-            noalias data: [*]T,
-            placed: usize,
-            noalias u_slots: [*]const Ops.Unsigned,
-            noalias bitmap: [*]const u64,
-            word_count: usize,
-        ) void {
-            const U = Ops.Unsigned;
-            assert(placed >= 3 and word_count > 0);
-            const u_data: [*]U = @ptrCast(data);
-            var w: usize = 0;
-            var bits: u64 = 0;
-            while (bits == 0) {
-                assert(w < word_count);
-                bits = bitmap[w];
-                w += 1;
-            }
-            const first = u_slots[((w - 1) << 6) + @ctz(bits)];
-            bits &= bits - 1;
-            while (bits == 0) {
-                assert(w < word_count);
-                bits = bitmap[w];
-                w += 1;
-            }
-            const second = u_slots[((w - 1) << 6) + @ctz(bits)];
-            bits &= bits - 1;
-            u_data[0] = if (second < first) second else first;
-            var carry = if (second < first) first else second;
-            var out: usize = 1;
-            var cur_base: usize = (w - 1) << 6;
-            while (true) {
-                while (bits != 0) : (bits &= bits - 1) {
-                    const u = u_slots[cur_base + @ctz(bits)];
-                    const below = u < carry;
-                    const emit = if (below) u else carry;
-                    carry = if (below) carry else u;
-                    if (emit < u_data[out - 1]) {
-                        @branchHint(.unlikely);
-                        insertDeep(U, u_data, out, emit);
-                    } else {
-                        u_data[out] = emit;
-                    }
-                    out += 1;
-                }
-                if (w >= word_count) break;
-                bits = bitmap[w];
-                cur_base = w << 6;
-                w += 1;
-            }
-            u_data[out] = carry;
-            assert(out + 1 == placed);
-            for (0..placed) |idx| data[idx] = Ops.fromSortable(u_data[idx]);
         }
 
         fn insertDeep(comptime S: type, data: [*]S, out: usize, value: S) void {
