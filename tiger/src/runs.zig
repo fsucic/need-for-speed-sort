@@ -229,48 +229,135 @@ pub fn RunOps(comptime T: type) type {
             assert(!(data[data.len - 1] < data[0]));
         }
 
-        /// Out-of-place dual-ended branchless merge (`a` and `b` strictly disjoint from `dst`).
-        /// Runs forward and backward streams simultaneously to double ILP on Apple Silicon!
-        fn mergeDualEndedOutOfPlace(a: []const T, b: []const T, dst: []T) void {
-            assert(a.len + b.len == dst.len);
-            assert(a.len > 0 and b.len > 0);
-            var a_lo: usize = 0;
-            var a_hi: usize = a.len;
-            var b_lo: usize = 0;
-            var b_hi: usize = b.len;
-            var d_lo: usize = 0;
-            var d_hi: usize = dst.len;
-
-            const half_steps = @min(a.len, b.len);
-            var step: usize = 0;
-            while (step < half_steps and a_lo < a_hi and b_lo < b_hi and d_lo + 1 < d_hi) : (step += 1) {
-                const av_l = a[a_lo];
-                const bv_l = b[b_lo];
-                const take_al = !(bv_l < av_l);
-                dst[d_lo] = if (take_al) av_l else bv_l;
-                d_lo += 1;
-                a_lo += @intFromBool(take_al);
-                b_lo += @intFromBool(!take_al);
-
-                const av_r = a[a_hi - 1];
-                const bv_r = b[b_hi - 1];
-                const take_ar = bv_r < av_r;
-                d_hi -= 1;
-                dst[d_hi] = if (take_ar) av_r else bv_r;
-                a_hi -= @intFromBool(take_ar);
-                b_hi -= @intFromBool(!take_ar);
+        /// Vectorized 8-key bitonic carry-merge (left-to-right in-place: `tmp` holds `data[0..mid)`).
+        /// Processes 8 keys per loop iteration in SIMD registers with 1 branch/8 keys and zero overlap.
+        fn mergeBitonicLeft(noalias data: [*]T, total_len: usize, noalias tmp: [*]const T, mid: usize) void {
+            assert(mid >= 8);
+            assert(total_len - mid >= 8);
+            const init_m = Small.mergeBitonic8x8(tmp[0..8].*, data[mid..][0..8].*);
+            data[0..8].* = init_m.lo;
+            var carry = init_m.hi;
+            var ai: usize = 8;
+            var bi: usize = mid + 8;
+            var di: usize = 8;
+            while (ai + 8 <= mid and bi + 8 <= total_len) {
+                const next: Small.Vec8 = if (!(data[bi] < tmp[ai])) blk: {
+                    const v: Small.Vec8 = tmp[ai..][0..8].*;
+                    ai += 8;
+                    break :blk v;
+                } else blk: {
+                    const v: Small.Vec8 = data[bi..][0..8].*;
+                    bi += 8;
+                    break :blk v;
+                };
+                const m = Small.mergeBitonic8x8(carry, next);
+                data[di..][0..8].* = m.lo;
+                di += 8;
+                carry = m.hi;
             }
-            while (a_lo < a_hi and b_lo < b_hi) : (d_lo += 1) {
-                const av = a[a_lo];
-                const bv = b[b_lo];
-                const take_a = !(bv < av);
-                dst[d_lo] = if (take_a) av else bv;
-                a_lo += @intFromBool(take_a);
-                b_lo += @intFromBool(!take_a);
+            const c_buf: [8]T = carry;
+            drainBitonicLeftTail(data, total_len, tmp, mid, ai, bi, di, &c_buf);
+            assert(!(data[total_len - 1] < data[0]));
+        }
+
+        fn drainBitonicLeftTail(
+            noalias data: [*]T,
+            total_len: usize,
+            noalias tmp: [*]const T,
+            mid: usize,
+            ai: usize,
+            bi_in: usize,
+            di_in: usize,
+            c_buf: *const [8]T,
+        ) void {
+            assert(ai <= mid and bi_in <= total_len);
+            assert(di_in + 8 + (mid - ai) == bi_in);
+            var di = di_in;
+            var bi = bi_in;
+            if (mid - ai < 8) {
+                var tail_a: [16]T = undefined;
+                const ta_len = 8 + (mid - ai);
+                Small.mergeBranchless(c_buf[0..8], tmp[ai..mid], tail_a[0..ta_len]);
+                var ti: usize = 0;
+                while (ti < ta_len and bi < total_len) : (di += 1) {
+                    const av = tail_a[ti];
+                    const bv = data[bi];
+                    const take_a = !(bv < av);
+                    data[di] = if (take_a) av else bv;
+                    ti += @intFromBool(take_a);
+                    bi += @intFromBool(!take_a);
+                }
+                if (ti < ta_len) @memcpy(data[di .. di + (ta_len - ti)], tail_a[ti..ta_len]);
+                return;
             }
-            if (a_lo < a_hi) @memcpy(dst[d_lo .. d_lo + (a_hi - a_lo)], a[a_lo..a_hi]);
-            if (b_lo < b_hi) @memcpy(dst[d_lo .. d_lo + (b_hi - b_lo)], b[b_lo..b_hi]);
-            assert(!(dst[dst.len - 1] < dst[0]));
+            var tail_b: [16]T = undefined;
+            const tb_len = 8 + (total_len - bi);
+            Small.mergeBranchless(c_buf[0..8], data[bi..total_len], tail_b[0..tb_len]);
+            Small.mergeBranchless(tmp[ai..mid], tail_b[0..tb_len], data[di..total_len]);
+        }
+
+        /// Vectorized 8-key bitonic carry-merge (right-to-left in-place: `tmp` holds `data[mid..]`).
+        fn mergeBitonicRight(noalias data: [*]T, mid: usize, noalias tmp: [*]const T, right_len: usize) void {
+            assert(mid >= 8);
+            assert(right_len >= 8);
+            const total_len = mid + right_len;
+            const init_m = Small.mergeBitonic8x8(data[mid - 8 ..][0..8].*, tmp[right_len - 8 ..][0..8].*);
+            data[total_len - 8 ..][0..8].* = init_m.hi;
+            var carry = init_m.lo;
+            var ai: usize = mid - 8;
+            var bi: usize = right_len - 8;
+            var di: usize = total_len - 8;
+            while (ai >= 8 and bi >= 8) {
+                const next: Small.Vec8 = if (tmp[bi - 1] < data[ai - 1]) blk: {
+                    ai -= 8;
+                    break :blk data[ai..][0..8].*;
+                } else blk: {
+                    bi -= 8;
+                    break :blk tmp[bi..][0..8].*;
+                };
+                const m = Small.mergeBitonic8x8(carry, next);
+                di -= 8;
+                data[di..][0..8].* = m.hi;
+                carry = m.lo;
+            }
+            const c_buf: [8]T = carry;
+            drainBitonicRightTail(data, ai, tmp, bi, di, &c_buf);
+            assert(!(data[total_len - 1] < data[0]));
+        }
+
+        fn drainBitonicRightTail(
+            noalias data: [*]T,
+            ai_in: usize,
+            noalias tmp: [*]const T,
+            bi: usize,
+            di_in: usize,
+            c_buf: *const [8]T,
+        ) void {
+            assert(di_in == ai_in + bi + 8);
+            assert(ai_in < 8 or bi < 8);
+            var di = di_in;
+            if (bi < 8) {
+                var tail_b: [16]T = undefined;
+                const tb_len = 8 + bi;
+                Small.mergeBranchless(tmp[0..bi], c_buf[0..8], tail_b[0..tb_len]);
+                var a = ai_in;
+                var b = tb_len;
+                while (a > 0 and b > 0) {
+                    di -= 1;
+                    const av = data[a - 1];
+                    const bv = tail_b[b - 1];
+                    const take_a = bv < av;
+                    data[di] = if (take_a) av else bv;
+                    a -= @intFromBool(take_a);
+                    b -= @intFromBool(!take_a);
+                }
+                if (b > 0) @memcpy(data[0..b], tail_b[0..b]);
+                return;
+            }
+            var tail_a: [16]T = undefined;
+            const ta_len = 8 + ai_in;
+            Small.mergeBranchless(data[0..ai_in], c_buf[0..8], tail_a[0..ta_len]);
+            Small.mergeBranchless(tail_a[0..ta_len], tmp[0..bi], data[0..di]);
         }
 
         /// 8-key block-skip branch-predicted merge for skewed runs (8:1..512:1, e.g. tail1 & Cook-Kim):
@@ -330,11 +417,6 @@ pub fn RunOps(comptime T: type) type {
 
         fn mergeBufferedLeft(data: []T, mid: usize, scratch: []T) void {
             assert(mid > 0 and mid <= scratch.len and mid < data.len);
-            if (data.len <= scratch.len and mid * 6 >= data.len - mid) {
-                mergeDualEndedOutOfPlace(data[0..mid], data[mid..], scratch[0..data.len]);
-                @memcpy(data, scratch[0..data.len]);
-                return;
-            }
             const tmp = scratch[0..mid];
             @memcpy(tmp, data[0..mid]);
             if (mid * 512 < data.len - mid) {
@@ -343,6 +425,10 @@ pub fn RunOps(comptime T: type) type {
             }
             if (mid * 6 < data.len - mid) {
                 mergeBranchyLeft(data, tmp, mid);
+                return;
+            }
+            if (mid >= 8 and data.len - mid >= 8) {
+                mergeBitonicLeft(data.ptr, data.len, tmp.ptr, mid);
                 return;
             }
             var a: usize = 0;
@@ -363,11 +449,6 @@ pub fn RunOps(comptime T: type) type {
         fn mergeBufferedRight(data: []T, mid: usize, scratch: []T) void {
             const right_len = data.len - mid;
             assert(right_len > 0 and right_len <= scratch.len and mid > 0);
-            if (data.len <= scratch.len and right_len * 6 >= mid) {
-                mergeDualEndedOutOfPlace(data[0..mid], data[mid..], scratch[0..data.len]);
-                @memcpy(data, scratch[0..data.len]);
-                return;
-            }
             const tmp = scratch[0..right_len];
             @memcpy(tmp, data[mid..]);
             if (right_len * 512 < mid) {
@@ -376,6 +457,10 @@ pub fn RunOps(comptime T: type) type {
             }
             if (right_len * 6 < mid) {
                 mergeBranchyRight(data, tmp, mid);
+                return;
+            }
+            if (mid >= 8 and right_len >= 8) {
+                mergeBitonicRight(data.ptr, mid, tmp.ptr, right_len);
                 return;
             }
             var a: usize = mid;
@@ -411,13 +496,11 @@ pub fn RunOps(comptime T: type) type {
                 const left_len = f.mid - lo;
                 const right_len = hi - f.mid;
                 if (left_len == 0 or right_len == 0) continue;
-                const balanced_can_dual = (left_len + right_len) > scratch.len and
-                    @min(left_len, right_len) * 6 >= @max(left_len, right_len);
                 if (left_len == 1 or right_len == 1) {
                     rotateLeft(data[lo..hi], left_len, scratch);
-                } else if (!balanced_can_dual and left_len <= scratch.len and left_len <= right_len) {
+                } else if (left_len <= scratch.len and left_len <= right_len) {
                     mergeBufferedLeft(data[lo..hi], left_len, scratch);
-                } else if (!balanced_can_dual and right_len <= scratch.len) {
+                } else if (right_len <= scratch.len) {
                     mergeBufferedRight(data[lo..hi], left_len, scratch);
                 } else {
                     const split = computeRotateSplit(data, lo, f.mid, hi);
