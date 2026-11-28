@@ -1,0 +1,658 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const config = @import("config.zig");
+const keys = @import("keys.zig");
+const KeyOps = keys.KeyOps;
+const Intervals = keys.Intervals;
+const SmallSort = @import("networks.zig").SmallSort;
+const RunOps = @import("runs.zig").RunOps;
+const DuplicateOps = @import("duplicates.zig").DuplicateOps;
+const BlockScatter = @import("scatter.zig").BlockScatter;
+const LeafFinishers = @import("leaves.zig").LeafFinishers;
+
+pub const CacheGeometry = config.CacheGeometry;
+
+/// TigerStyle NFS Sort engine parameterized by key type `T` and `CacheGeometry`.
+/// - Zero recursion (explicit bounded work stack and workspace-backed leaf stack).
+/// - Zero dynamic allocation inside sort (caller-supplied or thread-local static `Workspace`).
+/// - Strict O(1) (hence O(log n)) auxiliary space <= ~2.16 MiB on Apple Silicon, < 4 KiB call stack.
+pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
+    const P = config.DerivedParams(T, geom);
+    const Ops = KeyOps(T);
+    const Iv = Intervals(T);
+    const Small = SmallSort(T);
+    const Runs = RunOps(T);
+    const Dups = DuplicateOps(T, P.dup_large_slots, P.dup_large_max_distinct);
+    const Scatter = BlockScatter(T, P.block_keys_count, P.total_buckets_max);
+    const Leaves = LeafFinishers(
+        T,
+        P.count_bins_max,
+        P.digit_bins_max,
+        P.placement_slots_max,
+        P.placement_bitmap_words,
+        P.leaf_stack_capacity,
+    );
+
+    return struct {
+        pub const params = P;
+        pub const layout_tag: u8 = if (@sizeOf(T) == 8) 1 else 2;
+
+        pub const WorkItem = struct {
+            start: usize,
+            len: usize,
+            lo: T,
+            hi: T,
+            stagnant_passes: u8,
+            sampled: bool,
+        };
+
+        pub const LeafScratchMem = extern struct {
+            items: [P.leaf_items_cap]T,
+            digit_lo: [P.digit_bins_max]u32,
+            digit_hi: [P.digit_bins_max]u32,
+            offsets_primary: [P.count_bins_max + 1]u32,
+            leaf_stack: [P.leaf_stack_capacity]Leaves.LeafFrame,
+        };
+
+        pub const DupScratchMem = extern struct {
+            keys_table: [P.dup_large_slots]Ops.Unsigned,
+            counts_table: [P.dup_large_slots]u64,
+            sorted_keys: [P.dup_large_max_distinct]Ops.Unsigned,
+        };
+
+        pub const ScratchMem = extern union {
+            full: [P.scratch_keys_count]T,
+            leaf: LeafScratchMem,
+            dup: DupScratchMem,
+        };
+
+        comptime {
+            // Prove all disjoint scratch views fit inside `scratch_keys_count` for all 8 type/geom configs!
+            assert(@sizeOf(LeafScratchMem) <= @sizeOf([P.scratch_keys_count]T));
+            assert(@sizeOf(DupScratchMem) <= @sizeOf([P.scratch_keys_count]T));
+            assert(P.leaf_items_cap >= P.leaf_keys_max);
+        }
+
+        /// Fixed-size workspace with canary guards flanking scratch memory in ReleaseSafe.
+        /// Total size is ~2.16 MiB on Apple Silicon (strictly smaller than Filip's 2.36 MiB!).
+        pub const Workspace = struct {
+            canary_head: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
+            scratch: ScratchMem align(P.cache_line_bytes) = undefined,
+            canary_mid: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
+            placement_bitmap: [P.placement_bitmap_words]u64 align(P.cache_line_bytes) = undefined,
+            bucket_counts: [P.total_buckets_max]usize align(P.cache_line_bytes) = undefined,
+            bucket_starts: [P.total_buckets_max + 1]usize align(P.cache_line_bytes) = undefined,
+            frag_lens: [P.total_buckets_max]u32 align(P.cache_line_bytes) = undefined,
+            write_blks: [P.total_buckets_max]usize align(P.cache_line_bytes) = undefined,
+            read_end_blks: [P.total_buckets_max]usize align(P.cache_line_bytes) = undefined,
+            swap_bufs: [2][P.block_keys_count]T align(P.cache_line_bytes) = undefined,
+            overflow_buf: [P.block_keys_count]T align(P.cache_line_bytes) = undefined,
+            work_stack: [P.work_stack_capacity]WorkItem align(P.cache_line_bytes) = undefined,
+            canary_tail: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
+
+            pub fn initCanaries(self: *Workspace) void {
+                @memset(&self.canary_head, P.canary_magic_u64);
+                @memset(&self.canary_mid, P.canary_magic_u64);
+                @memset(&self.canary_tail, P.canary_magic_u64);
+                assert(self.canary_head[0] == P.canary_magic_u64);
+                assert(self.canary_tail[0] == P.canary_magic_u64);
+            }
+
+            pub fn assertCanariesIntact(self: *const Workspace) void {
+                for (self.canary_head) |w| assert(w == P.canary_magic_u64);
+                for (self.canary_mid) |w| assert(w == P.canary_magic_u64);
+                for (self.canary_tail) |w| assert(w == P.canary_magic_u64);
+            }
+        };
+
+        const Bounds = struct { lo: T, hi: T };
+
+        const SampleSummary = struct {
+            core_lo: T,
+            core_hi: T,
+            distinct_count: u32,
+            has_extreme_tail: bool,
+        };
+
+        /// Main entry point: sorts `data` in ascending order (NaNs last for floats)
+        /// using only `ws` with zero recursion, zero heap allocations, and < 4 KiB call stack.
+        pub fn sortWithWorkspace(data: []T, ws: *Workspace) void {
+            ws.assertCanariesIntact();
+            if (data.len < 2) return;
+            const valid_len = Ops.partitionNans(data);
+            if (valid_len < 2) return;
+            const active = data[0..valid_len];
+
+            if (active.len <= 64) {
+                Small.sortSmall(active);
+                ws.assertCanariesIntact();
+                return;
+            }
+            if (Runs.tryNaturalRuns(active, &ws.scratch.full, ws, sortSubrangeEntry)) {
+                ws.assertCanariesIntact();
+                return;
+            }
+            if (active.len >= 128 and Runs.tryNearlySorted(active, &ws.scratch.full)) {
+                ws.assertCanariesIntact();
+                return;
+            }
+            sortGeneral(active, ws);
+            ws.assertCanariesIntact();
+        }
+
+        fn sortSubrangeEntry(ws: *Workspace, slice: []T) void {
+            if (slice.len <= 64) {
+                Small.sortSmall(slice);
+                return;
+            }
+            assert(slice.len > 64);
+            sortGeneral(slice, ws);
+            assert(!(slice[slice.len - 1] < slice[0]));
+        }
+
+        fn sortGeneral(data: []T, ws: *Workspace) void {
+            assert(data.len > 64);
+            if (data.len >= 4096) {
+                const sample = analyzeSample(data);
+                if (sample.distinct_count <= 450 and
+                    Dups.tryLowCardinalitySort(P.dup_small_slots, P.dup_small_slots / 4, data, makeDupScratch(ws))) return;
+                if (data.len >= 500_000 and sample.distinct_count <= 505 and
+                    Dups.tryLowCardinalitySort(P.dup_large_slots, P.dup_large_max_distinct, data, makeDupScratch(ws))) return;
+                if (data.len <= P.leaf_keys_max) {
+                    if (sample.has_extreme_tail) {
+                        sortLeafWithTailPeel(data, sample.core_lo, sample.core_hi, ws);
+                        return;
+                    }
+                    const ex = scanExtrema(data);
+                    if (ex.lo != ex.hi) Leaves.finishLeaf(data, ex.lo, ex.hi, makeLeafScratch(ws), sample.distinct_count >= 508);
+                    return;
+                }
+                startLargeSort(data, sample, ws);
+                return;
+            }
+            const ex = scanExtrema(data);
+            if (ex.lo != ex.hi) Leaves.finishLeaf(data, ex.lo, ex.hi, makeLeafScratch(ws), true);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        fn sortLeafWithTailPeel(data: []T, core_lo: T, core_hi: T, ws: *Workspace) void {
+            assert(data.len <= P.leaf_keys_max and core_lo < core_hi);
+            const lo_end = partitionLess(data, core_lo);
+            const mid_end = lo_end + partitionLessEqual(data[lo_end..], core_hi);
+            assert(lo_end <= mid_end and mid_end <= data.len);
+            const leaf_sc = makeLeafScratch(ws);
+            finishPart(data[0..lo_end], leaf_sc);
+            finishPart(data[lo_end..mid_end], leaf_sc);
+            finishPart(data[mid_end..], leaf_sc);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        fn finishPart(part: []T, leaf_sc: Leaves.LeafScratch) void {
+            assert(part.len <= leaf_sc.leaf_items.len);
+            if (part.len <= 64) {
+                Small.sortSmall(part);
+                return;
+            }
+            const ex = scanExtrema(part);
+            if (ex.lo != ex.hi) Leaves.finishLeaf(part, ex.lo, ex.hi, leaf_sc, true);
+            assert(!(part[part.len - 1] < part[0]));
+        }
+
+        fn partitionLess(data: []T, pivot: T) usize {
+            assert(data.len > 0);
+            var w: usize = 0;
+            for (0..data.len) |r| {
+                if (data[r] < pivot) {
+                    const tmp = data[w];
+                    data[w] = data[r];
+                    data[r] = tmp;
+                    w += 1;
+                }
+            }
+            assert(w <= data.len);
+            return w;
+        }
+
+        fn partitionLessEqual(data: []T, pivot: T) usize {
+            if (data.len == 0) return 0;
+            var w: usize = 0;
+            for (0..data.len) |r| {
+                if (!(pivot < data[r])) {
+                    const tmp = data[w];
+                    data[w] = data[r];
+                    data[r] = tmp;
+                    w += 1;
+                }
+            }
+            assert(w <= data.len);
+            if (w > 0) assert(!(pivot < data[0]));
+            return w;
+        }
+
+        fn startLargeSort(data: []T, sample: SampleSummary, ws: *Workspace) void {
+            assert(data.len > P.leaf_keys_max);
+            var sp: u32 = 0;
+            if (sample.core_lo != sample.core_hi) {
+                pushWork(ws, &sp, .{
+                    .start = 0,
+                    .len = data.len,
+                    .lo = sample.core_lo,
+                    .hi = sample.core_hi,
+                    .stagnant_passes = 0,
+                    .sampled = true,
+                });
+            } else {
+                const ex = scanExtrema(data);
+                if (ex.lo == ex.hi) return;
+                pushWork(ws, &sp, .{
+                    .start = 0,
+                    .len = data.len,
+                    .lo = ex.lo,
+                    .hi = ex.hi,
+                    .stagnant_passes = 0,
+                    .sampled = false,
+                });
+            }
+            drainWorkStack(data, ws, &sp);
+            assert(sp == 0);
+        }
+
+        fn drainWorkStack(data: []T, ws: *Workspace, sp: *u32) void {
+            assert(sp.* >= 1 and sp.* <= P.work_stack_capacity);
+            while (sp.* > 0) {
+                sp.* -= 1;
+                const item = ws.work_stack[sp.*];
+                assert(item.start + item.len <= data.len);
+                const slice = data[item.start .. item.start + item.len];
+                if (slice.len <= 64) {
+                    Small.sortSmall(slice);
+                    continue;
+                }
+                if (item.lo == item.hi or Leaves.isHomogeneous(slice)) continue;
+                if (slice.len <= P.leaf_keys_max) {
+                    const bounds: Bounds = if (item.sampled) scanExtrema(slice) else .{ .lo = item.lo, .hi = item.hi };
+                    if (bounds.lo != bounds.hi) Leaves.finishLeaf(slice, bounds.lo, bounds.hi, makeLeafScratch(ws), true);
+                    continue;
+                }
+                partitionAndDispatch(data, item, ws, sp);
+            }
+            assert(sp.* == 0);
+        }
+
+        fn partitionAndDispatch(data: []T, item: WorkItem, ws: *Workspace, sp: *u32) void {
+            const slice = data[item.start .. item.start + item.len];
+            assert(slice.len > P.leaf_keys_max);
+            const fanout = chooseFanout(slice.len);
+            const iv = Iv.init(item.lo, item.hi, fanout);
+            const sc_ws = makeScatterScratch(ws);
+            const res = if (item.sampled)
+                @call(.never_inline, Scatter.partition, .{ true, slice, iv, sc_ws })
+            else
+                @call(.never_inline, Scatter.partition, .{ false, slice, iv, sc_ws });
+            dispatchChildren(data, item, iv, res, ws, sp);
+            assert(sp.* <= P.work_stack_capacity);
+        }
+
+        /// Dispatches child buckets directly into `ws.work_stack` with zero stack-buffer allocation.
+        /// Places the largest pushed child at the bottom of this wave (`base_sp`) to bound stack depth.
+        fn dispatchChildren(
+            data: []T,
+            parent: WorkItem,
+            iv: Iv,
+            res: Scatter.Result,
+            ws: *Workspace,
+            sp: *u32,
+        ) void {
+            assert(res.total_buckets >= 2 and res.total_buckets <= P.total_buckets_max);
+            const stall_limit = parent.len - parent.len / 20;
+            const leaf_sc = makeLeafScratch(ws);
+            const base_sp = sp.*;
+
+            for (0..res.total_buckets) |b| {
+                const c_start = parent.start + ws.bucket_starts[b];
+                const c_len = ws.bucket_starts[b + 1] - ws.bucket_starts[b];
+                if (c_len <= 1) continue;
+                const child_slice = data[c_start .. c_start + c_len];
+                if (c_len <= 64) {
+                    Small.sortSmall(child_slice);
+                    continue;
+                }
+                const bounds = computeChildRange(parent, iv, res, @intCast(b), child_slice);
+                if (bounds.lo == bounds.hi and ((comptime !Ops.is_float) or Leaves.isHomogeneous(child_slice))) continue;
+                if (c_len <= P.leaf_keys_max) {
+                    Leaves.finishLeaf(child_slice, bounds.lo, bounds.hi, leaf_sc, true);
+                    continue;
+                }
+                enqueueLargeChild(child_slice, c_start, parent, bounds.lo, bounds.hi, stall_limit, ws, sp);
+            }
+            prioritizeLargestWave(ws, base_sp, sp.*);
+            assert(sp.* <= P.work_stack_capacity);
+        }
+
+        fn enqueueLargeChild(
+            child_slice: []T,
+            c_start: usize,
+            parent: WorkItem,
+            lo: T,
+            hi: T,
+            stall_limit: usize,
+            ws: *Workspace,
+            sp: *u32,
+        ) void {
+            assert(child_slice.len > P.leaf_keys_max);
+            if (child_slice.len > stall_limit) {
+                if (Leaves.isHomogeneous(child_slice)) return;
+                if (parent.stagnant_passes >= P.stagnant_passes_max or sp.* >= P.work_stack_capacity) {
+                    Small.iterativeIntroSort(child_slice);
+                    return;
+                }
+                const ex = scanExtrema(child_slice);
+                if (ex.lo == ex.hi) return;
+                pushWork(ws, sp, .{
+                    .start = c_start,
+                    .len = child_slice.len,
+                    .lo = ex.lo,
+                    .hi = ex.hi,
+                    .stagnant_passes = parent.stagnant_passes + 1,
+                    .sampled = false,
+                });
+                return;
+            }
+            if (sp.* >= P.work_stack_capacity) {
+                Small.iterativeIntroSort(child_slice);
+                return;
+            }
+            pushWork(ws, sp, .{
+                .start = c_start,
+                .len = child_slice.len,
+                .lo = lo,
+                .hi = hi,
+                .stagnant_passes = 0,
+                .sampled = false,
+            });
+            assert(sp.* <= P.work_stack_capacity);
+        }
+
+        fn prioritizeLargestWave(ws: *Workspace, base_sp: u32, end_sp: u32) void {
+            assert(base_sp <= end_sp and end_sp <= P.work_stack_capacity);
+            if (end_sp <= base_sp + 1) return;
+            var max_idx: u32 = base_sp;
+            var idx: u32 = base_sp + 1;
+            while (idx < end_sp) : (idx += 1) {
+                if (ws.work_stack[idx].len > ws.work_stack[max_idx].len) max_idx = idx;
+            }
+            const tmp = ws.work_stack[base_sp];
+            ws.work_stack[base_sp] = ws.work_stack[max_idx];
+            ws.work_stack[max_idx] = tmp;
+            assert(ws.work_stack[base_sp].len >= ws.work_stack[max_idx].len);
+        }
+
+        fn computeChildRange(
+            parent: WorkItem,
+            iv: Iv,
+            res: Scatter.Result,
+            b: u32,
+            child_slice: []const T,
+        ) Bounds {
+            assert(b < res.total_buckets);
+            const raw: Bounds = if (parent.sampled) blk: {
+                if (b == 0) break :blk .{ .lo = res.observed_min, .hi = parent.lo };
+                if (b == res.total_buckets - 1) break :blk .{ .lo = parent.hi, .hi = res.observed_max };
+                const cb = iv.childBounds(b - 1);
+                break :blk .{ .lo = cb.lo, .hi = cb.hi };
+            } else blk: {
+                const cb = iv.childBounds(b);
+                break :blk .{ .lo = cb.lo, .hi = cb.hi };
+            };
+            if (comptime Ops.is_float) {
+                if (raw.lo < raw.hi) return raw;
+                return scanExtrema(child_slice);
+            }
+            assert(raw.lo <= raw.hi);
+            return raw;
+        }
+
+        /// Jittered stratified sample (128-bit overflow-free stride jitter):
+        /// 512 sorted quantiles + 4096-point extrema probe on large arrays.
+        fn analyzeSample(data: []const T) SampleSummary {
+            assert(data.len >= 512);
+            const sample_n: usize = 512;
+            var sample: [sample_n]T align(64) = undefined;
+            const stride = data.len / sample_n;
+            assert(stride >= 1);
+            var rng: u32 = 0x243F_6A88;
+            for (0..sample_n) |i| {
+                sample[i] = data[i * stride + keys.jitteredOffset(&rng, stride)];
+            }
+            Small.iterativeIntroSort(&sample);
+
+            var s_lo = sample[0];
+            var s_hi = sample[sample_n - 1];
+            if (data.len >= 1_000_000) {
+                const extra_n: usize = 4096;
+                const ex_stride = data.len / extra_n;
+                for (0..extra_n) |i| {
+                    const v = data[i * ex_stride + keys.jitteredOffset(&rng, ex_stride)];
+                    if (v < s_lo) s_lo = v;
+                    if (s_hi < v) s_hi = v;
+                }
+            }
+            var distinct: u32 = 1;
+            for (1..sample_n) |i| {
+                if (Ops.toSortable(sample[i]) != Ops.toSortable(sample[i - 1])) distinct += 1;
+            }
+            return pickCoreBounds(&sample, s_lo, s_hi, distinct);
+        }
+
+        fn pickCoreBounds(sample: *const [512]T, s_lo: T, s_hi: T, distinct: u32) SampleSummary {
+            assert(distinct >= 1 and distinct <= 512);
+            assert(!(s_hi < s_lo));
+            const inner_lo = sample[64];
+            const inner_hi = sample[447];
+            if (comptime Ops.is_float) {
+                const spread = @as(f64, @floatCast(inner_hi)) - @as(f64, @floatCast(inner_lo));
+                const lo_gap = @as(f64, @floatCast(inner_lo)) - @as(f64, @floatCast(s_lo));
+                const hi_gap = @as(f64, @floatCast(s_hi)) - @as(f64, @floatCast(inner_hi));
+                const ok_sp = spread > 0.0 and std.math.isFinite(spread);
+                const has_lo = ok_sp and s_lo < inner_lo and (!std.math.isFinite(lo_gap) or lo_gap > spread * 64.0);
+                const has_hi = ok_sp and inner_hi < s_hi and (!std.math.isFinite(hi_gap) or hi_gap > spread * 64.0);
+                const c_lo: T = if (has_lo and std.math.isFinite(@as(f64, @floatCast(inner_lo)) - spread))
+                    @max(s_lo, @as(T, @floatCast(@as(f64, @floatCast(inner_lo)) - spread)))
+                else
+                    s_lo;
+                const c_hi: T = if (has_hi and std.math.isFinite(@as(f64, @floatCast(inner_hi)) + spread))
+                    @min(s_hi, @as(T, @floatCast(@as(f64, @floatCast(inner_hi)) + spread)))
+                else
+                    s_hi;
+                return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi };
+            }
+            const spread = Ops.distance(inner_hi, inner_lo);
+            const has_lo = spread > 0 and s_lo < inner_lo and Ops.distance(inner_lo, s_lo) / 64 > spread;
+            const has_hi = spread > 0 and inner_hi < s_hi and Ops.distance(s_hi, inner_hi) / 64 > spread;
+            const c_lo = if (has_lo) @max(s_lo, Ops.fromSortable(Ops.toSortable(inner_lo) -| spread)) else s_lo;
+            const c_hi = if (has_hi) @min(s_hi, Ops.fromSortable(Ops.toSortable(inner_hi) +| spread)) else s_hi;
+            return .{ .core_lo = c_lo, .core_hi = c_hi, .distinct_count = distinct, .has_extreme_tail = has_lo or has_hi };
+        }
+
+        /// Four-lane ILP min/max scan across `data`.
+        pub fn scanExtrema(data: []const T) Bounds {
+            assert(data.len > 0);
+            var lo0 = data[0];
+            var lo1 = data[0];
+            var lo2 = data[0];
+            var lo3 = data[0];
+            var hi0 = data[0];
+            var hi1 = data[0];
+            var hi2 = data[0];
+            var hi3 = data[0];
+            var i: usize = 0;
+            while (i + 4 <= data.len) : (i += 4) {
+                const a = data[i];
+                const b = data[i + 1];
+                const c = data[i + 2];
+                const d = data[i + 3];
+                if (a < lo0) lo0 = a;
+                if (hi0 < a) hi0 = a;
+                if (b < lo1) lo1 = b;
+                if (hi1 < b) hi1 = b;
+                if (c < lo2) lo2 = c;
+                if (hi2 < c) hi2 = c;
+                if (d < lo3) lo3 = d;
+                if (hi3 < d) hi3 = d;
+            }
+            while (i < data.len) : (i += 1) {
+                const x = data[i];
+                if (x < lo0) lo0 = x;
+                if (hi0 < x) hi0 = x;
+            }
+            const lo = @min(@min(lo0, lo1), @min(lo2, lo3));
+            const hi = @max(@max(hi0, hi1), @max(hi2, hi3));
+            assert(!(hi < lo));
+            return .{ .lo = lo, .hi = hi };
+        }
+
+        inline fn chooseFanout(n: usize) u32 {
+            assert(n > P.leaf_keys_max);
+            const target_child: usize = @min(P.leaf_keys_max / 2, @as(usize, 55_000));
+            const needed: usize = (n + target_child - 1) / target_child;
+            const clamped: u32 = @intCast(@min(@max(needed, 64), P.core_buckets_max));
+            const result = std.math.ceilPowerOfTwoAssert(u32, clamped);
+            assert(result <= P.core_buckets_max);
+            return result;
+        }
+
+        inline fn pushWork(ws: *Workspace, sp: *u32, item: WorkItem) void {
+            assert(sp.* < P.work_stack_capacity and item.len > 0);
+            ws.work_stack[sp.*] = item;
+            sp.* += 1;
+            assert(sp.* <= P.work_stack_capacity);
+        }
+
+        inline fn makeScatterScratch(ws: *Workspace) Scatter.Scratch {
+            assert(ws.scratch.full.len >= P.scratch_keys_count);
+            return .{
+                .staging = &ws.scratch.full,
+                .bucket_counts = &ws.bucket_counts,
+                .bucket_starts = &ws.bucket_starts,
+                .frag_lens = &ws.frag_lens,
+                .write_blks = &ws.write_blks,
+                .read_end_blks = &ws.read_end_blks,
+                .swap_bufs = &ws.swap_bufs,
+                .overflow_buf = &ws.overflow_buf,
+            };
+        }
+
+        inline fn makeLeafScratch(ws: *Workspace) Leaves.LeafScratch {
+            assert(ws.scratch.leaf.items.len >= P.leaf_keys_max);
+            return .{
+                .items = &ws.scratch.full,
+                .leaf_items = &ws.scratch.leaf.items,
+                .bitmap = &ws.placement_bitmap,
+                .digit_lo = &ws.scratch.leaf.digit_lo,
+                .digit_hi = &ws.scratch.leaf.digit_hi,
+                .offsets_primary = &ws.scratch.leaf.offsets_primary,
+                .leaf_stack = &ws.scratch.leaf.leaf_stack,
+            };
+        }
+
+        inline fn makeDupScratch(ws: *Workspace) Dups.DupScratch {
+            assert(ws.scratch.dup.keys_table.len == P.dup_large_slots);
+            return .{
+                .keys_table = &ws.scratch.dup.keys_table,
+                .counts_table = &ws.scratch.dup.counts_table,
+                .sorted_keys = &ws.scratch.dup.sorted_keys,
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation static C ABI exports (Apple Silicon & x86 proxy variants)
+// ---------------------------------------------------------------------------
+const DefaultGeom = if (@hasDecl(@import("root"), "tiger_use_x86_proxy") and @import("root").tiger_use_x86_proxy)
+    CacheGeometry.x86_proxy
+else
+    CacheGeometry.apple_silicon;
+
+const SorterU64 = Sorter(u64, DefaultGeom);
+const SorterI64 = Sorter(i64, DefaultGeom);
+const SorterU32 = Sorter(u32, DefaultGeom);
+const SorterF64 = Sorter(f64, DefaultGeom);
+
+comptime {
+    // Prove all 64-bit workspace layouts share identical canary addresses!
+    assert(@sizeOf(SorterU64.Workspace) == @sizeOf(SorterI64.Workspace));
+    assert(@sizeOf(SorterU64.Workspace) == @sizeOf(SorterF64.Workspace));
+    assert(@offsetOf(SorterU64.Workspace, "canary_mid") == @offsetOf(SorterI64.Workspace, "canary_mid"));
+    assert(@offsetOf(SorterU64.Workspace, "canary_mid") == @offsetOf(SorterF64.Workspace, "canary_mid"));
+    assert(@offsetOf(SorterU64.Workspace, "canary_tail") == @offsetOf(SorterI64.Workspace, "canary_tail"));
+    assert(@offsetOf(SorterU64.Workspace, "canary_tail") == @offsetOf(SorterF64.Workspace, "canary_tail"));
+}
+
+const shared_ws_bytes: usize = @max(
+    @max(@sizeOf(SorterU64.Workspace), @sizeOf(SorterI64.Workspace)),
+    @max(@sizeOf(SorterU32.Workspace), @sizeOf(SorterF64.Workspace)),
+);
+
+threadlocal var tls_ws_bytes: [shared_ws_bytes]u8 align(128) = undefined;
+threadlocal var tls_ws_layout_tag: u8 = 0;
+
+/// Returns thread-local workspace for `S`, verifying outgoing layout canaries on width switch
+/// (fixes mixed u64/i64/f64 <-> u32 C ABI transitions on the same thread!) and applying a
+/// zero-instruction asm barrier so LLVM never re-emits `_tlv_get_addr` inside hot loops.
+fn getTlsWorkspace(comptime S: type) *S.Workspace {
+    assert(@sizeOf(S.Workspace) <= shared_ws_bytes);
+    const raw_ws: *S.Workspace = @ptrCast(@alignCast(&tls_ws_bytes));
+    if (tls_ws_layout_tag != S.layout_tag) {
+        if (tls_ws_layout_tag == SorterU64.layout_tag) {
+            const prev64: *const SorterU64.Workspace = @ptrCast(@alignCast(&tls_ws_bytes));
+            prev64.assertCanariesIntact();
+        } else if (tls_ws_layout_tag == SorterU32.layout_tag) {
+            const prev32: *const SorterU32.Workspace = @ptrCast(@alignCast(&tls_ws_bytes));
+            prev32.assertCanariesIntact();
+        }
+        raw_ws.initCanaries();
+        tls_ws_layout_tag = S.layout_tag;
+    }
+    assert(tls_ws_layout_tag == S.layout_tag);
+    return asm volatile (""
+        : [ret] "=r" (-> *S.Workspace),
+        : [in] "0" (raw_ws),
+    );
+}
+
+export fn nfss_tiger_init_thread() callconv(.c) void {
+    const ws = getTlsWorkspace(SorterU64);
+    ws.assertCanariesIntact();
+    assert(tls_ws_layout_tag == SorterU64.layout_tag);
+}
+
+export fn nfss_tiger_sort_u64(ptr: ?[*]u64, len: usize) callconv(.c) void {
+    if (len < 2) return;
+    assert(ptr != null and len >= 2);
+    @call(.never_inline, SorterU64.sortWithWorkspace, .{ ptr.?[0..len], getTlsWorkspace(SorterU64) });
+}
+
+export fn nfss_tiger_sort_i64(ptr: ?[*]i64, len: usize) callconv(.c) void {
+    if (len < 2) return;
+    assert(ptr != null and len >= 2);
+    @call(.never_inline, SorterI64.sortWithWorkspace, .{ ptr.?[0..len], getTlsWorkspace(SorterI64) });
+}
+
+export fn nfss_tiger_sort_u32(ptr: ?[*]u32, len: usize) callconv(.c) void {
+    if (len < 2) return;
+    assert(ptr != null and len >= 2);
+    @call(.never_inline, SorterU32.sortWithWorkspace, .{ ptr.?[0..len], getTlsWorkspace(SorterU32) });
+}
+
+export fn nfss_tiger_sort_f64(ptr: ?[*]f64, len: usize) callconv(.c) void {
+    if (len < 2) return;
+    assert(ptr != null and len >= 2);
+    @call(.never_inline, SorterF64.sortWithWorkspace, .{ ptr.?[0..len], getTlsWorkspace(SorterF64) });
+}
+
+export fn nfss_tiger_workspace_bytes_u64() callconv(.c) usize {
+    assert(shared_ws_bytes >= @sizeOf(SorterU64.Workspace));
+    assert(shared_ws_bytes >= @sizeOf(SorterU32.Workspace));
+    return shared_ws_bytes;
+}

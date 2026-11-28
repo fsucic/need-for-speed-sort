@@ -1,0 +1,8 @@
+{"state":{"mem_layout":"uninit","tls_tag":0,"active_type":"none","active_scratch":"none","calls":0,"abort_hit":false}}
+{"action":"InitThread","state":{"mem_layout":"tag64","tls_tag":1,"active_type":"none","calls":1,"abort_hit":false}}
+{"action":"BeginSort","params":["u32"],"state":{"mem_layout":"tag32","tls_tag":2,"active_type":"u32","calls":2,"abort_hit":false}}
+{"action":"EndSort","state":{"mem_layout":"tag32","tls_tag":2,"active_type":"none","abort_hit":false}}
+{"action":"BeginSort","params":["u64"],"state":{"mem_layout":"tag64","tls_tag":1,"active_type":"u64","calls":3,"abort_hit":false}}
+{"action":"EndSort","state":{"mem_layout":"tag64","tls_tag":1,"active_type":"none","abort_hit":false}}
+{"action":"BeginSort","params":["f64"],"state":{"mem_layout":"tag64","tls_tag":1,"active_type":"f64","calls":4,"abort_hit":false}}
+{"action":"EndSort","state":{"mem_layout":"tag64","tls_tag":1,"active_type":"none","abort_hit":false}}

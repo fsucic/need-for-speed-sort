@@ -33,6 +33,9 @@
 #ifdef NFS_BENCH_CLASSIC
 #include "nfs_classic.h"
 #endif
+#ifdef NFS_BENCH_TIGER
+#include "nfss_tiger.h"
+#endif
 #include "pdqsort.h"
 // Sequential ips4o only: Apple headers define _REENTRANT, which would pull in its TBB parallel path.
 #undef _REENTRANT
@@ -266,6 +269,9 @@ static std::map<std::string, std::function<void(std::vector<T> &)>> algorithms()
 #ifdef NFS_BENCH_CLASSIC
         {"classic", [](auto &v) { nfs_classic::sort(v.begin(), v.end()); }},
 #endif
+#ifdef NFS_BENCH_TIGER
+        {"tiger", [](auto &v) { nfs_tiger::sort(v.begin(), v.end()); }},
+#endif
         {"std", [](auto &v) { std::sort(v.begin(), v.end()); }},
         {"pdq", [](auto &v) { pdqsort(v.begin(), v.end()); }},
         {"ips4o", [](auto &v) { ips4o::sort(v.begin(), v.end()); }},
@@ -370,8 +376,10 @@ int main(int argc, char **argv) {
         else if (k == "--data") o.data_dir = val();
         else die("unknown flag " + k);
     }
+#ifdef __APPLE__
     // macOS cannot pin to a core; the highest QoS keeps the thread on performance cores.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 
     if (repetitions.empty() || sizes.empty() || (repetitions.size() != 1 && repetitions.size() != sizes.size()))
         die("--runs needs one count or one count per size");

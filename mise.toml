@@ -1,0 +1,7 @@
+[tools]
+zig = "0.16.0"
+rust = "1.99.1"
+python = "3.14.6"
+cmake = "latest"
+ninja = "latest"
+hyperfine = "latest"

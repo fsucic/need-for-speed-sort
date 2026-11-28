@@ -1,0 +1,665 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const keys = @import("keys.zig");
+const SmallSort = @import("networks.zig").SmallSort;
+
+/// Zero-recursion, zero-allocation SIMD natural-run detector (native NEON 128-bit / AVX2 256-bit / AVX-512 512-bit),
+/// galloping/branchy merger, and spike-resilient Cook-Kim near-sorted extractor.
+pub fn RunOps(comptime T: type) type {
+    const Small = SmallSort(T);
+    const min_vec: comptime_int = 16 / @sizeOf(T);
+    const max_vec: comptime_int = 64 / @sizeOf(T);
+    const VecLen: comptime_int = blk: {
+        if (std.simd.suggestVectorLength(T)) |suggested| {
+            break :blk @min(@max(suggested, min_vec), max_vec);
+        }
+        break :blk min_vec;
+    };
+    const Vec = @Vector(VecLen, T);
+    const MaskVec = @Vector(VecLen, bool);
+
+    return struct {
+        const max_runs_count: u32 = 4;
+
+        fn upperBound(slice: []const T, value: T) usize {
+            var lo: usize = 0;
+            var hi: usize = slice.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (!(value < slice[mid])) lo = mid + 1 else hi = mid;
+            }
+            assert(lo == hi and lo <= slice.len);
+            if (lo < slice.len) assert(value < slice[lo]);
+            return lo;
+        }
+
+        fn lowerBound(slice: []const T, value: T) usize {
+            var lo: usize = 0;
+            var hi: usize = slice.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (slice[mid] < value) lo = mid + 1 else hi = mid;
+            }
+            assert(lo == hi and lo <= slice.len);
+            if (lo < slice.len) assert(!(slice[lo] < value));
+            return lo;
+        }
+
+        fn gallopForward(comptime strict: bool, slice: []const T, value: T) usize {
+            assert(slice.len > 0);
+            var step: usize = 1;
+            var lo: usize = 0;
+            while (step < slice.len) {
+                const cmp = if (comptime strict) !(value < slice[step]) else slice[step] < value;
+                if (!cmp) break;
+                lo = step;
+                step = (step << 1) + 1;
+            }
+            const hi = @min(step, slice.len);
+            assert(lo <= hi);
+            const sub = if (comptime strict) upperBound(slice[lo..hi], value) else lowerBound(slice[lo..hi], value);
+            assert(lo + sub <= slice.len);
+            return lo + sub;
+        }
+
+        fn gallopBackward(slice: []const T, value: T) usize {
+            assert(slice.len > 0);
+            const len = slice.len;
+            var step: usize = 1;
+            var prev: usize = 0;
+            while (step < len and value < slice[len - 1 - step]) {
+                prev = step;
+                step = (step << 1) + 1;
+            }
+            const hi_idx = len - prev;
+            const lo_idx = len - @min(step, len);
+            assert(lo_idx <= hi_idx);
+            const idx = lo_idx + upperBound(slice[lo_idx..hi_idx], value);
+            assert(idx <= len);
+            return len - idx;
+        }
+
+        /// SIMD-accelerated in-place slice reversal (128-bit NEON vector lane swaps).
+        pub fn reverseSlice(slice: []T) void {
+            if (slice.len < 2) return;
+            var lo: usize = 0;
+            var hi: usize = slice.len;
+            const rev_mask = comptime blk: {
+                var m: [VecLen]i32 = undefined;
+                for (0..VecLen) |k| m[k] = @intCast(VecLen - 1 - k);
+                break :blk m;
+            };
+            while (hi - lo >= 2 * VecLen) {
+                hi -= VecLen;
+                const v_lo: Vec = slice[lo..][0..VecLen].*;
+                const v_hi: Vec = slice[hi..][0..VecLen].*;
+                slice[lo..][0..VecLen].* = @shuffle(T, v_hi, undefined, rev_mask);
+                slice[hi..][0..VecLen].* = @shuffle(T, v_lo, undefined, rev_mask);
+                lo += VecLen;
+            }
+            while (lo + 1 < hi) {
+                hi -= 1;
+                const tmp = slice[lo];
+                slice[lo] = slice[hi];
+                slice[hi] = tmp;
+                lo += 1;
+            }
+            assert(lo <= hi and hi <= slice.len);
+        }
+
+        fn rotateLeft(slice: []T, mid: usize, scratch: []T) void {
+            assert(mid <= slice.len);
+            assert(scratch.len >= 64);
+            if (mid == 0 or mid == slice.len) return;
+            if (mid == 1) {
+                const first_val = slice[0];
+                std.mem.copyForwards(T, slice[0 .. slice.len - 1], slice[1..]);
+                slice[slice.len - 1] = first_val;
+                return;
+            }
+            if (mid + 1 == slice.len) {
+                const last_val = slice[slice.len - 1];
+                std.mem.copyBackwards(T, slice[1..], slice[0 .. slice.len - 1]);
+                slice[0] = last_val;
+                return;
+            }
+            if (mid <= scratch.len) {
+                @memcpy(scratch[0..mid], slice[0..mid]);
+                std.mem.copyForwards(T, slice[0 .. slice.len - mid], slice[mid..]);
+                @memcpy(slice[slice.len - mid ..], scratch[0..mid]);
+                return;
+            }
+            const right_len = slice.len - mid;
+            if (right_len <= scratch.len) {
+                @memcpy(scratch[0..right_len], slice[mid..]);
+                std.mem.copyBackwards(T, slice[right_len..], slice[0..mid]);
+                @memcpy(slice[0..right_len], scratch[0..right_len]);
+                return;
+            }
+            reverseSlice(slice[0..mid]);
+            reverseSlice(slice[mid..]);
+            reverseSlice(slice);
+        }
+
+        /// NEON SIMD 64-key branchless monotonic run scanner (single branch per 64 keys).
+        fn scanRunEnd(comptime descending: bool, data: []const T, start_idx: usize) usize {
+            assert(start_idx < data.len);
+            var p: usize = start_idx + 1;
+            const probe_end = @min(data.len, p + 8);
+            while (p < probe_end) : (p += 1) {
+                const broken = if (comptime descending) data[p - 1] < data[p] else data[p] < data[p - 1];
+                if (broken) return p;
+            }
+            const chunk_keys: usize = @max(@as(usize, 64), VecLen * 8);
+            while (p + chunk_keys <= data.len) {
+                var acc: MaskVec = @splat(false);
+                var k: usize = 0;
+                while (k < chunk_keys) : (k += VecLen) {
+                    const prev_v: Vec = data[p + k - 1 ..][0..VecLen].*;
+                    const curr_v: Vec = data[p + k ..][0..VecLen].*;
+                    const cmp = if (comptime descending) prev_v < curr_v else curr_v < prev_v;
+                    acc = @select(bool, acc, @as(MaskVec, @splat(true)), cmp);
+                }
+                if (@reduce(.Or, acc)) break;
+                p += chunk_keys;
+            }
+            while (p < data.len) : (p += 1) {
+                const broken = if (comptime descending) data[p - 1] < data[p] else data[p] < data[p - 1];
+                if (broken) break;
+            }
+            assert(p > start_idx);
+            assert(p <= data.len);
+            return p;
+        }
+
+        /// Galloping merge for extreme ratios (>= 32:1, e.g. tail1 / nearlysorted 1%),
+        /// using fast `@memcpy` whenever destination and source do not overlap.
+        fn mergeGallopLeft(data: []T, tmp: []const T, mid: usize) void {
+            assert(tmp.len == mid);
+            assert(mid < data.len);
+            var a: usize = 0;
+            var b: usize = mid;
+            var dst: usize = 0;
+            while (a < mid and b < data.len) {
+                const take_b = gallopForward(false, data[b..], tmp[a]);
+                if (take_b > 0) {
+                    if (dst + take_b <= b) {
+                        @memcpy(data[dst .. dst + take_b], data[b .. b + take_b]);
+                    } else {
+                        std.mem.copyForwards(T, data[dst .. dst + take_b], data[b .. b + take_b]);
+                    }
+                    dst += take_b;
+                    b += take_b;
+                }
+                if (b == data.len) break;
+                const count_a = @max(gallopForward(true, tmp[a..], data[b]), 1);
+                @memcpy(data[dst .. dst + count_a], tmp[a .. a + count_a]);
+                dst += count_a;
+                a += count_a;
+            }
+            if (a < mid) @memcpy(data[dst .. dst + (mid - a)], tmp[a..mid]);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        fn mergeGallopRight(data: []T, tmp: []const T, mid: usize) void {
+            const right_len = tmp.len;
+            assert(right_len > 0);
+            assert(mid + right_len == data.len);
+            var a: usize = mid;
+            var b: usize = right_len;
+            var dst: usize = data.len;
+            while (a > 0 and b > 0) {
+                const take_a = gallopBackward(data[0..a], tmp[b - 1]);
+                if (take_a > 0) {
+                    dst -= take_a;
+                    a -= take_a;
+                    if (dst >= a + take_a) {
+                        @memcpy(data[dst .. dst + take_a], data[a .. a + take_a]);
+                    } else {
+                        std.mem.copyBackwards(T, data[dst .. dst + take_a], data[a .. a + take_a]);
+                    }
+                }
+                if (a == 0) break;
+                dst -= 1;
+                b -= 1;
+                data[dst] = tmp[b];
+            }
+            if (b > 0) @memcpy(data[0..b], tmp[0..b]);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        /// Out-of-place dual-ended branchless merge (`a` and `b` strictly disjoint from `dst`).
+        /// Runs forward and backward streams simultaneously to double ILP on Apple Silicon!
+        fn mergeDualEndedOutOfPlace(a: []const T, b: []const T, dst: []T) void {
+            assert(a.len + b.len == dst.len);
+            assert(a.len > 0 and b.len > 0);
+            var a_lo: usize = 0;
+            var a_hi: usize = a.len;
+            var b_lo: usize = 0;
+            var b_hi: usize = b.len;
+            var d_lo: usize = 0;
+            var d_hi: usize = dst.len;
+
+            const half_steps = @min(a.len, b.len);
+            var step: usize = 0;
+            while (step < half_steps and a_lo < a_hi and b_lo < b_hi and d_lo + 1 < d_hi) : (step += 1) {
+                const av_l = a[a_lo];
+                const bv_l = b[b_lo];
+                const take_al = !(bv_l < av_l);
+                dst[d_lo] = if (take_al) av_l else bv_l;
+                d_lo += 1;
+                a_lo += @intFromBool(take_al);
+                b_lo += @intFromBool(!take_al);
+
+                const av_r = a[a_hi - 1];
+                const bv_r = b[b_hi - 1];
+                const take_ar = bv_r < av_r;
+                d_hi -= 1;
+                dst[d_hi] = if (take_ar) av_r else bv_r;
+                a_hi -= @intFromBool(take_ar);
+                b_hi -= @intFromBool(!take_ar);
+            }
+            while (a_lo < a_hi and b_lo < b_hi) : (d_lo += 1) {
+                const av = a[a_lo];
+                const bv = b[b_lo];
+                const take_a = !(bv < av);
+                dst[d_lo] = if (take_a) av else bv;
+                a_lo += @intFromBool(take_a);
+                b_lo += @intFromBool(!take_a);
+            }
+            if (a_lo < a_hi) @memcpy(dst[d_lo .. d_lo + (a_hi - a_lo)], a[a_lo..a_hi]);
+            if (b_lo < b_hi) @memcpy(dst[d_lo .. d_lo + (b_hi - b_lo)], b[b_lo..b_hi]);
+            assert(!(dst[dst.len - 1] < dst[0]));
+        }
+
+        /// Nested-loop dominant-stream merge for skewed runs (6:1..32:1, e.g. tail10):
+        /// keeps the rare-side key pinned in a register and prevents LLVM csel if-conversion.
+        fn mergeBranchyLeft(data: []T, tmp: []const T, mid: usize) void {
+            assert(tmp.len == mid and mid < data.len);
+            var a: usize = 0;
+            var b: usize = mid;
+            var dst: usize = 0;
+            while (a < mid and b < data.len) {
+                const av = tmp[a];
+                while (b < data.len and data[b] < av) {
+                    data[dst] = data[b];
+                    dst += 1;
+                    b += 1;
+                }
+                data[dst] = av;
+                dst += 1;
+                a += 1;
+            }
+            if (a < mid) @memcpy(data[dst .. dst + (mid - a)], tmp[a..mid]);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        fn mergeBranchyRight(data: []T, tmp: []const T, mid: usize) void {
+            const right_len = tmp.len;
+            assert(right_len > 0 and mid + right_len == data.len);
+            var a: usize = mid;
+            var b: usize = right_len;
+            var dst: usize = data.len;
+            while (a > 0 and b > 0) {
+                const bv = tmp[b - 1];
+                while (a > 0 and bv < data[a - 1]) {
+                    dst -= 1;
+                    a -= 1;
+                    data[dst] = data[a];
+                }
+                dst -= 1;
+                b -= 1;
+                data[dst] = bv;
+            }
+            if (b > 0) @memcpy(data[0..b], tmp[0..b]);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        fn mergeBufferedLeft(data: []T, mid: usize, scratch: []T) void {
+            assert(mid > 0 and mid <= scratch.len and mid < data.len);
+            if (data.len <= scratch.len and mid * 6 >= data.len - mid) {
+                mergeDualEndedOutOfPlace(data[0..mid], data[mid..], scratch[0..data.len]);
+                @memcpy(data, scratch[0..data.len]);
+                return;
+            }
+            const tmp = scratch[0..mid];
+            @memcpy(tmp, data[0..mid]);
+            if (mid * 32 < data.len - mid) {
+                mergeGallopLeft(data, tmp, mid);
+                return;
+            }
+            if (mid * 6 < data.len - mid) {
+                mergeBranchyLeft(data, tmp, mid);
+                return;
+            }
+            var a: usize = 0;
+            var b: usize = mid;
+            var dst: usize = 0;
+            while (a < mid and b < data.len) : (dst += 1) {
+                const av = tmp[a];
+                const bv = data[b];
+                const take_a = !(bv < av);
+                data[dst] = if (take_a) av else bv;
+                a += @intFromBool(take_a);
+                b += @intFromBool(!take_a);
+            }
+            if (a < mid) @memcpy(data[dst .. dst + (mid - a)], tmp[a..mid]);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        fn mergeBufferedRight(data: []T, mid: usize, scratch: []T) void {
+            const right_len = data.len - mid;
+            assert(right_len > 0 and right_len <= scratch.len and mid > 0);
+            if (data.len <= scratch.len and right_len * 6 >= mid) {
+                mergeDualEndedOutOfPlace(data[0..mid], data[mid..], scratch[0..data.len]);
+                @memcpy(data, scratch[0..data.len]);
+                return;
+            }
+            const tmp = scratch[0..right_len];
+            @memcpy(tmp, data[mid..]);
+            if (right_len * 32 < mid) {
+                mergeGallopRight(data, tmp, mid);
+                return;
+            }
+            if (right_len * 6 < mid) {
+                mergeBranchyRight(data, tmp, mid);
+                return;
+            }
+            var a: usize = mid;
+            var b: usize = right_len;
+            var dst: usize = data.len;
+            while (a > 0 and b > 0) {
+                dst -= 1;
+                const av = data[a - 1];
+                const bv = tmp[b - 1];
+                const take_a = bv < av;
+                data[dst] = if (take_a) av else bv;
+                a -= @intFromBool(take_a);
+                b -= @intFromBool(!take_a);
+            }
+            if (b > 0) @memcpy(data[0..b], tmp[0..b]);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+
+        /// Zero-recursion bounded-scratch merge of `data[0..mid)` and `data[mid..]`.
+        pub fn mergeRuns(data: []T, mid_in: usize, scratch: []T) void {
+            assert(mid_in <= data.len and scratch.len >= 64);
+            const Frame = struct { lo: usize, mid: usize, hi: usize };
+            var stack: [128]Frame = undefined;
+            var sp: usize = 1;
+            stack[0] = .{ .lo = 0, .mid = mid_in, .hi = data.len };
+
+            while (sp > 0) {
+                sp -= 1;
+                const f = stack[sp];
+                if (f.mid == f.lo or f.mid == f.hi or !(data[f.mid] < data[f.mid - 1])) continue;
+                const lo = f.lo + upperBound(data[f.lo..f.mid], data[f.mid]);
+                const hi = f.mid + lowerBound(data[f.mid..f.hi], data[f.mid - 1]);
+                const left_len = f.mid - lo;
+                const right_len = hi - f.mid;
+                if (left_len == 0 or right_len == 0) continue;
+                const balanced_can_dual = (left_len + right_len) > scratch.len and
+                    @min(left_len, right_len) * 6 >= @max(left_len, right_len);
+                if (left_len == 1 or right_len == 1) {
+                    rotateLeft(data[lo..hi], left_len, scratch);
+                } else if (!balanced_can_dual and left_len <= scratch.len and left_len <= right_len) {
+                    mergeBufferedLeft(data[lo..hi], left_len, scratch);
+                } else if (!balanced_can_dual and right_len <= scratch.len) {
+                    mergeBufferedRight(data[lo..hi], left_len, scratch);
+                } else {
+                    const split = computeRotateSplit(data, lo, f.mid, hi);
+                    rotateLeft(data[split.a..split.b], f.mid - split.a, scratch);
+                    const cut = split.a + (split.b - f.mid);
+                    assert(sp + 2 <= stack.len);
+                    stack[sp] = .{ .lo = cut, .mid = split.b, .hi = hi };
+                    stack[sp + 1] = .{ .lo = lo, .mid = split.a, .hi = cut };
+                    sp += 2;
+                }
+            }
+        }
+
+        fn computeRotateSplit(data: []const T, lo: usize, mid: usize, hi: usize) struct { a: usize, b: usize } {
+            const left_len = mid - lo;
+            const right_len = hi - mid;
+            assert(left_len > 0);
+            assert(right_len > 0);
+            if (left_len >= right_len) {
+                const a = lo + left_len / 2;
+                const b = mid + lowerBound(data[mid..hi], data[a]);
+                return .{ .a = a, .b = b };
+            }
+            const b = mid + right_len / 2;
+            const a = lo + upperBound(data[lo..mid], data[b]);
+            return .{ .a = a, .b = b };
+        }
+
+        /// Detects up to 4 long natural monotonic runs or a sorted prefix/suffix >= n/2.
+        pub fn tryNaturalRuns(
+            data: []T,
+            scratch: []T,
+            ctx: anytype,
+            comptime sort_remainder_fn: fn (@TypeOf(ctx), []T) void,
+        ) bool {
+            assert(data.len >= 32);
+            assert(scratch.len >= 64);
+            var bounds: [max_runs_count + 1]usize = undefined;
+            var desc: [max_runs_count]bool = undefined;
+            bounds[0] = 0;
+            var p: usize = 0;
+            var run_count: u32 = 0;
+            const min_run_len = @max(@as(usize, 16), data.len / 16);
+
+            while (p < data.len and run_count < max_runs_count) {
+                const is_desc = p + 1 < data.len and data[p + 1] < data[p];
+                const run_end = if (is_desc) scanRunEnd(true, data, p) else scanRunEnd(false, data, p);
+                if (run_end < data.len and (run_end - p) < min_run_len) break;
+                desc[run_count] = is_desc;
+                run_count += 1;
+                bounds[run_count] = run_end;
+                p = run_end;
+            }
+            if (p < data.len) {
+                return handlePartialRun(data, scratch, ctx, sort_remainder_fn, &bounds, &desc, p, run_count);
+            }
+            finalizeRuns(data, scratch, bounds[0 .. run_count + 1], desc[0..run_count]);
+            return true;
+        }
+
+        fn handlePartialRun(
+            data: []T,
+            scratch: []T,
+            ctx: anytype,
+            comptime sort_remainder_fn: fn (@TypeOf(ctx), []T) void,
+            bounds: *[max_runs_count + 1]usize,
+            desc: *[max_runs_count]bool,
+            p: usize,
+            run_count: u32,
+        ) bool {
+            assert(p < data.len);
+            assert(run_count <= max_runs_count);
+            if (run_count > 0 and p >= data.len / 2 and run_count < max_runs_count) {
+                sort_remainder_fn(ctx, data[p..]);
+                desc[run_count] = false;
+                bounds[run_count + 1] = data.len;
+                finalizeRuns(data, scratch, bounds[0 .. run_count + 2], desc[0 .. run_count + 1]);
+                return true;
+            }
+            if (run_count == 0 and data.len >= 32) {
+                const is_desc = data[data.len - 1] < data[data.len - 2];
+                var start: usize = data.len - 2;
+                if (is_desc) {
+                    while (start > 0 and !(data[start - 1] < data[start])) : (start -= 1) {}
+                } else {
+                    while (start > 0 and !(data[start] < data[start - 1])) : (start -= 1) {}
+                }
+                if (data.len - start >= data.len / 2) {
+                    sort_remainder_fn(ctx, data[0..start]);
+                    if (is_desc) reverseSlice(data[start..]);
+                    mergeRuns(data, start, scratch);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        fn finalizeRuns(data: []T, scratch: []T, bounds: []const usize, desc: []const bool) void {
+            const runs = desc.len;
+            assert(bounds.len == runs + 1);
+            assert(runs >= 1 and runs <= max_runs_count);
+            for (0..runs) |i| {
+                if (desc[i]) reverseSlice(data[bounds[i]..bounds[i + 1]]);
+            }
+            var width: usize = 1;
+            while (width < runs) : (width *= 2) {
+                var i: usize = 0;
+                while (i + width < runs) : (i += 2 * width) {
+                    const hi = bounds[@min(runs, i + 2 * width)];
+                    mergeRuns(data[bounds[i]..hi], bounds[i + width] - bounds[i], scratch);
+                }
+            }
+        }
+
+        /// Spike-resilient Cook-Kim near-sorted extractor.
+        /// Fires ONLY when jittered 256-stratum probe shows <= ~3% swaps AND estimated
+        /// displaced keys fit inside `scratch` (keeping 100K/10M 3x-5x wins while skipping
+        /// doomed 100M / 5%-swap scans in <1us so sparse placement crushes them!).
+        pub fn tryNearlySorted(data: []T, scratch: []T) bool {
+            assert(data.len >= 128);
+            assert(scratch.len >= 1024);
+            if (!looksNearlySorted(data, scratch.len)) return false;
+            return cookKimExtractAndMerge(data, scratch);
+        }
+
+        fn cookKimExtractAndMerge(data: []T, scratch: []T) bool {
+            assert(data.len >= 32);
+            const max_displaced = @min(scratch.len, @max(data.len / 12, @as(usize, 32)));
+            var kept_len: usize = 1;
+            var disp_len: usize = 0;
+            var consec_drops: u32 = 0;
+
+            for (1..data.len) |r| {
+                const x = data[r];
+                if (!(x < data[kept_len - 1])) {
+                    data[kept_len] = x;
+                    kept_len += 1;
+                    consec_drops = 0;
+                    continue;
+                }
+                if (disp_len == max_displaced) {
+                    @memcpy(data[kept_len .. kept_len + disp_len], scratch[0..disp_len]);
+                    assert(kept_len + disp_len == r);
+                    return false;
+                }
+                if (!handleCookKimDrop(data, scratch, x, &kept_len, &disp_len, &consec_drops, max_displaced)) {
+                    @memcpy(data[kept_len .. kept_len + disp_len], scratch[0..disp_len]);
+                    assert(kept_len + disp_len == r + 1);
+                    return false;
+                }
+            }
+            assert(kept_len + disp_len == data.len);
+            if (disp_len == 0) return true;
+            Small.iterativeIntroSort(scratch[0..disp_len]);
+            mergeDisplacedBack(data, kept_len, scratch[0..disp_len]);
+            return true;
+        }
+
+        inline fn handleCookKimDrop(
+            data: []T,
+            scratch: []T,
+            x: T,
+            kept_len: *usize,
+            disp_len: *usize,
+            consec_drops: *u32,
+            max_displaced: usize,
+        ) bool {
+            assert(disp_len.* < max_displaced);
+            if (kept_len.* >= 2 and !(x < data[kept_len.* - 2])) {
+                scratch[disp_len.*] = data[kept_len.* - 1];
+                data[kept_len.* - 1] = x;
+                disp_len.* += 1;
+                consec_drops.* = 0;
+                return true;
+            }
+            if (kept_len.* == 1) {
+                scratch[disp_len.*] = data[0];
+                data[0] = x;
+                disp_len.* += 1;
+                consec_drops.* = 0;
+                return true;
+            }
+            scratch[disp_len.*] = x;
+            disp_len.* += 1;
+            consec_drops.* += 1;
+            // Unwind bounded multi-key high spike using max of last 3 dropped keys (immune to low spikes!).
+            if (consec_drops.* >= 3) {
+                assert(disp_len.* >= 3);
+                const d0 = scratch[disp_len.* - 3];
+                const d1 = scratch[disp_len.* - 2];
+                const d2 = scratch[disp_len.* - 1];
+                const m01 = if (d0 < d1) d1 else d0;
+                const ref = if (m01 < d2) d2 else m01;
+                var unwound: u32 = 0;
+                while (unwound < 4 and kept_len.* > 1 and ref < data[kept_len.* - 1]) : (unwound += 1) {
+                    if (disp_len.* == max_displaced) return false;
+                    kept_len.* -= 1;
+                    scratch[disp_len.*] = data[kept_len.*];
+                    disp_len.* += 1;
+                }
+                consec_drops.* = 0;
+            }
+            return true;
+        }
+
+        fn looksNearlySorted(data: []const T, scratch_cap: usize) bool {
+            assert(data.len >= 128);
+            assert(scratch_cap >= 1024);
+            const probes: usize = @min(@as(usize, 256), data.len / 2);
+            const stride = (data.len - 1) / probes;
+            assert(stride >= 1);
+            var rng: u32 = 0x7A3D_9E11;
+            var local_descents: u32 = 0;
+            var macro_descents: u32 = 0;
+            var prev_val = data[0];
+            for (0..probes) |k| {
+                const idx = k * stride + keys.jitteredOffset(&rng, stride);
+                const cur_val = data[idx];
+                local_descents += @intFromBool(data[idx + 1] < cur_val);
+                if (k > 0) macro_descents += @intFromBool(cur_val < prev_val);
+                prev_val = cur_val;
+            }
+            if (local_descents * 20 > probes or macro_descents * 20 > probes) return false;
+            // Ensure estimated displaced keys fit inside `scratch_cap` (avoids 100M bailout waste!).
+            const est_disp_num: u128 = @as(u128, data.len) * @as(u128, @max(local_descents, 1));
+            const cap_limit: u128 = @as(u128, scratch_cap) * @as(u128, probes);
+            return est_disp_num <= cap_limit * 2;
+        }
+
+        fn mergeDisplacedBack(data: []T, kept_len: usize, disp: []const T) void {
+            assert(kept_len + disp.len == data.len);
+            assert(disp.len > 0);
+            if (disp.len * 32 < kept_len) {
+                mergeGallopRight(data, disp, kept_len);
+                return;
+            }
+            if (disp.len * 6 < kept_len) {
+                mergeBranchyRight(data, disp, kept_len);
+                return;
+            }
+            var a: usize = kept_len;
+            var b: usize = disp.len;
+            var dst: usize = data.len;
+            while (a > 0 and b > 0) {
+                dst -= 1;
+                const av = data[a - 1];
+                const bv = disp[b - 1];
+                const take_a = bv < av;
+                data[dst] = if (take_a) av else bv;
+                a -= @intFromBool(take_a);
+                b -= @intFromBool(!take_a);
+            }
+            if (b > 0) @memcpy(data[0..b], disp[0..b]);
+            assert(!(data[data.len - 1] < data[0]));
+        }
+    };
+}
