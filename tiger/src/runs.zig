@@ -515,6 +515,8 @@ pub fn RunOps(comptime T: type) type {
                     mergeBufferedLeft(data[lo..hi], left_len, scratch);
                 } else if (right_len <= scratch.len) {
                     mergeBufferedRight(data[lo..hi], left_len, scratch);
+                } else if (tryMergeBlocksInPlace(data[lo..hi], left_len, scratch)) {
+                    continue;
                 } else {
                     const split = computeRotateSplit(data, lo, f.mid, hi);
                     rotateLeft(data[split.a..split.b], f.mid - split.a, scratch);
@@ -525,6 +527,321 @@ pub fn RunOps(comptime T: type) type {
                     sp += 2;
                 }
             }
+        }
+
+        const MergePairRes = struct { out: usize, carry_pos: usize, carry_len: usize, carry_orig: u8 };
+
+        /// Single-sweep in-place block merge (Huang-Langston / Kim & Kutzner / WikiSort, `arXiv:2509.24540`):
+        /// permutes L2-hot blocks by first key in one cycle-leader pass, then merges in one rolling-carry
+        /// sweep (zero-copy skip on consecutive same-origin blocks + SIMD bitonic / vector-skip pair merge).
+        fn tryMergeBlocksInPlace(data: []T, mid: usize, scratch: []T) bool {
+            assert(mid > 0 and mid < data.len);
+            const max_blocks: usize = 8192;
+            const meta_keys: usize = (max_blocks * 3 + @sizeOf(T) - 1) / @sizeOf(T);
+            const block_sz: usize = if (data.len / 4096 <= max_blocks)
+                4096
+            else if (data.len / 8192 <= max_blocks)
+                8192
+            else
+                16384;
+            if (scratch.len < 2 * block_sz + meta_keys) return false;
+            const n_a = mid / block_sz;
+            const n_b = (data.len - mid) / block_sz;
+            const n_blks = n_a + n_b;
+            if (n_a < 2 or n_b < 2 or n_blks > max_blocks) return false;
+
+            const rem_a = mid - n_a * block_sz;
+            const rem_b = (data.len - mid) - n_b * block_sz;
+            const body_len = n_blks * block_sz;
+            const body = data[rem_a .. rem_a + body_len];
+            const carry_buf = scratch[0..block_sz];
+            const swap_buf = scratch[block_sz .. 2 * block_sz];
+            const meta_bytes: [*]u8 = @ptrCast(scratch[2 * block_sz ..].ptr);
+            const perm: [*]u16 = @ptrCast(@alignCast(meta_bytes));
+            const orig: [*]u8 = meta_bytes + max_blocks * 2;
+
+            buildBlockPermutation(body, block_sz, n_a, n_b, perm, orig);
+            permuteBlocksCycleLeader(body, block_sz, n_blks, perm, swap_buf);
+            sweepMergeBlocks(body, block_sz, n_blks, orig, carry_buf);
+            if (rem_a > 0 and body[0] < data[rem_a - 1]) {
+                mergeBufferedLeft(data[0 .. rem_a + body_len], rem_a, scratch);
+            }
+            const mid_b = rem_a + body_len;
+            if (rem_b > 0 and data[mid_b] < data[mid_b - 1]) {
+                mergeBufferedRight(data, mid_b, scratch);
+            }
+            assert(!(data[data.len - 1] < data[0]));
+            return true;
+        }
+
+        fn buildBlockPermutation(body: []const T, block_sz: usize, n_a: usize, n_b: usize, perm: [*]u16, orig: [*]u8) void {
+            assert(n_a >= 2 and n_b >= 2 and block_sz >= 64);
+            var ia: usize = 0;
+            var ib: usize = 0;
+            var k: usize = 0;
+            while (ia < n_a and ib < n_b) : (k += 1) {
+                if (!(body[(n_a + ib) * block_sz] < body[ia * block_sz])) {
+                    perm[k] = @intCast(ia);
+                    orig[k] = 0;
+                    ia += 1;
+                } else {
+                    perm[k] = @intCast(n_a + ib);
+                    orig[k] = 1;
+                    ib += 1;
+                }
+            }
+            while (ia < n_a) : ({ ia += 1; k += 1; }) {
+                perm[k] = @intCast(ia);
+                orig[k] = 0;
+            }
+            while (ib < n_b) : ({ ib += 1; k += 1; }) {
+                perm[k] = @intCast(n_a + ib);
+                orig[k] = 1;
+            }
+            assert(k == n_a + n_b);
+        }
+
+        fn permuteBlocksCycleLeader(body: []T, block_sz: usize, n_blks: usize, perm: [*]u16, swap_buf: []T) void {
+            assert(n_blks >= 4 and swap_buf.len == block_sz);
+            const done_bit: u16 = 0x8000;
+            for (0..n_blks) |start| {
+                if ((perm[start] & done_bit) != 0) continue;
+                if (perm[start] == start) {
+                    perm[start] |= done_bit;
+                    continue;
+                }
+                @memcpy(swap_buf, body[start * block_sz .. (start + 1) * block_sz]);
+                var cur = start;
+                while (true) {
+                    const src: usize = perm[cur] & ~done_bit;
+                    perm[cur] |= done_bit;
+                    if (src == start) {
+                        @memcpy(body[cur * block_sz .. (cur + 1) * block_sz], swap_buf);
+                        break;
+                    }
+                    @memcpy(body[cur * block_sz .. (cur + 1) * block_sz], body[src * block_sz .. (src + 1) * block_sz]);
+                    cur = src;
+                }
+            }
+            assert((perm[n_blks - 1] & done_bit) != 0);
+        }
+
+        fn sweepMergeBlocks(body: []T, block_sz: usize, n_blks: usize, orig: [*]const u8, carry_buf: []T) void {
+            assert(n_blks >= 4 and carry_buf.len == block_sz);
+            var out: usize = 0;
+            var carry_pos: usize = 0;
+            var carry_len: usize = 0;
+            var carry_orig: u8 = 0;
+            for (0..n_blks) |k| {
+                const blk_start = k * block_sz;
+                const blk_orig = orig[k];
+                if (carry_len == 0 or blk_orig == carry_orig or !(body[blk_start] < carry_buf[carry_pos + carry_len - 1])) {
+                    if (carry_len > 0) {
+                        @memcpy(body[out .. out + carry_len], carry_buf[carry_pos .. carry_pos + carry_len]);
+                        out += carry_len;
+                        carry_len = 0;
+                        carry_pos = 0;
+                    }
+                    assert(out == blk_start);
+                    if (k + 1 >= n_blks or orig[k + 1] == blk_orig) {
+                        out += block_sz;
+                    } else {
+                        @memcpy(carry_buf, body[blk_start .. blk_start + block_sz]);
+                        carry_len = block_sz;
+                        carry_orig = blk_orig;
+                    }
+                    continue;
+                }
+                const res = mergeBlockPair(body.ptr, out, blk_start, block_sz, carry_buf, carry_pos, carry_len, blk_orig, carry_orig);
+                out = res.out;
+                carry_pos = res.carry_pos;
+                carry_len = res.carry_len;
+                carry_orig = res.carry_orig;
+                assert(out + carry_len == (k + 1) * block_sz);
+            }
+            if (carry_len > 0) {
+                @memcpy(body[out .. out + carry_len], carry_buf[carry_pos .. carry_pos + carry_len]);
+                out += carry_len;
+            }
+            assert(out == n_blks * block_sz and !(body[out - 1] < body[0]));
+        }
+
+        fn mergeBlockPair(
+            body: [*]T,
+            out_in: usize,
+            blk_off: usize,
+            b_len: usize,
+            carry_buf: []T,
+            c_pos: usize,
+            c_len: usize,
+            blk_orig: u8,
+            carry_orig: u8,
+        ) MergePairRes {
+            assert(out_in + c_len == blk_off and c_len > 0 and b_len >= 8);
+            if (c_len * 6 < b_len) {
+                return mergeBlockBranchy(body, out_in, blk_off, b_len, carry_buf, c_pos, c_len, blk_orig, carry_orig);
+            }
+            if (c_len >= 8) {
+                return mergeBlockBitonic(body, out_in, blk_off, b_len, carry_buf, c_pos, c_len, blk_orig, carry_orig);
+            }
+            var out = out_in;
+            var ci: usize = 0;
+            var bi: usize = 0;
+            while (ci < c_len and bi < b_len) : (out += 1) {
+                const av = carry_buf[c_pos + ci];
+                const bv = body[blk_off + bi];
+                const take_a = !(bv < av);
+                body[out] = if (take_a) av else bv;
+                ci += @intFromBool(take_a);
+                bi += @intFromBool(!take_a);
+            }
+            if (ci == c_len) {
+                const rem = b_len - bi;
+                @memcpy(carry_buf[0..rem], body[blk_off + bi .. blk_off + b_len]);
+                return .{ .out = out, .carry_pos = 0, .carry_len = rem, .carry_orig = blk_orig };
+            }
+            return .{ .out = out, .carry_pos = c_pos + ci, .carry_len = c_len - ci, .carry_orig = carry_orig };
+        }
+
+        fn mergeBlockBranchy(
+            noalias body: [*]T,
+            out_in: usize,
+            blk_off: usize,
+            b_len: usize,
+            noalias carry_buf: []T,
+            c_pos: usize,
+            c_len: usize,
+            blk_orig: u8,
+            carry_orig: u8,
+        ) MergePairRes {
+            assert(out_in + c_len == blk_off and c_len > 0);
+            var out = out_in;
+            var ci: usize = 0;
+            var bi: usize = 0;
+            while (ci < c_len and bi < b_len) {
+                const cv = carry_buf[c_pos + ci];
+                while (bi + 8 <= b_len and body[blk_off + bi + 7] < cv) {
+                    const v: @Vector(8, T) = body[blk_off + bi ..][0..8].*;
+                    body[out..][0..8].* = v;
+                    out += 8;
+                    bi += 8;
+                }
+                while (bi < b_len and body[blk_off + bi] < cv) {
+                    body[out] = body[blk_off + bi];
+                    out += 1;
+                    bi += 1;
+                }
+                if (bi == b_len) break;
+                body[out] = cv;
+                out += 1;
+                ci += 1;
+            }
+            if (ci == c_len) {
+                const rem = b_len - bi;
+                @memcpy(carry_buf[0..rem], body[blk_off + bi .. blk_off + b_len]);
+                assert(out + rem == blk_off + b_len);
+                return .{ .out = out, .carry_pos = 0, .carry_len = rem, .carry_orig = blk_orig };
+            }
+            assert(out + (c_len - ci) == blk_off + b_len);
+            return .{ .out = out, .carry_pos = c_pos + ci, .carry_len = c_len - ci, .carry_orig = carry_orig };
+        }
+
+        fn mergeBlockBitonic(
+            noalias body: [*]T,
+            out_in: usize,
+            blk_off: usize,
+            b_len: usize,
+            noalias carry_buf: []T,
+            c_pos: usize,
+            c_len: usize,
+            blk_orig: u8,
+            carry_orig: u8,
+        ) MergePairRes {
+            assert(out_in + c_len == blk_off and c_len >= 8 and b_len >= 8);
+            const init_m = Small.mergeBitonic8x8(carry_buf[c_pos..][0..8].*, body[blk_off..][0..8].*);
+            body[out_in..][0..8].* = init_m.lo;
+            var v_carry = init_m.hi;
+            var out = out_in + 8;
+            var ci: usize = 8;
+            var bi: usize = 8;
+            while (ci + 8 < c_len and bi + 8 < b_len) {
+                const next: Small.Vec8 = if (!(body[blk_off + bi] < carry_buf[c_pos + ci])) blk: {
+                    const v: Small.Vec8 = carry_buf[c_pos + ci ..][0..8].*;
+                    ci += 8;
+                    break :blk v;
+                } else blk: {
+                    const v: Small.Vec8 = body[blk_off + bi ..][0..8].*;
+                    bi += 8;
+                    break :blk v;
+                };
+                const m = Small.mergeBitonic8x8(v_carry, next);
+                body[out..][0..8].* = m.lo;
+                out += 8;
+                v_carry = m.hi;
+            }
+            const vc: [8]T = v_carry;
+            const res = drainBlockBitonicTail(body, out, blk_off, b_len, carry_buf, c_pos, c_len, ci, bi, &vc, blk_orig, carry_orig);
+            assert(res.out + res.carry_len == blk_off + b_len);
+            return res;
+        }
+
+        fn drainBlockBitonicTail(
+            noalias body: [*]T,
+            out_in: usize,
+            blk_off: usize,
+            b_len: usize,
+            noalias carry_buf: []T,
+            c_pos: usize,
+            c_len: usize,
+            ci_in: usize,
+            bi_in: usize,
+            vc: *const [8]T,
+            blk_orig: u8,
+            carry_orig: u8,
+        ) MergePairRes {
+            assert(c_len - ci_in <= 8 or b_len - bi_in <= 8);
+            const winner_is_blk = !(body[blk_off + b_len - 1] < carry_buf[c_pos + c_len - 1]);
+            const stop_val = if (winner_is_blk) carry_buf[c_pos + c_len - 1] else body[blk_off + b_len - 1];
+            var out = out_in;
+            if (c_len - ci_in <= 8) {
+                var rem_c: [16]T = undefined;
+                const rc_len = 8 + (c_len - ci_in);
+                Small.mergeBranchless(vc[0..8], carry_buf[c_pos + ci_in .. c_pos + c_len], rem_c[0..rc_len]);
+                var rci: usize = 0;
+                var bi = bi_in;
+                while (rci < rc_len and bi < b_len and (!winner_is_blk or !(stop_val < rem_c[rci]))) : (out += 1) {
+                    const take_a = !(body[blk_off + bi] < rem_c[rci]);
+                    body[out] = if (take_a) rem_c[rci] else body[blk_off + bi];
+                    rci += @intFromBool(take_a); bi += @intFromBool(!take_a);
+                }
+                while (winner_is_blk and rci < rc_len and !(stop_val < rem_c[rci])) : ({ rci += 1; out += 1; }) body[out] = rem_c[rci];
+                const rc_rem = rc_len - rci;
+                @memcpy(carry_buf[0..rc_rem], rem_c[rci..rc_len]);
+                if (!winner_is_blk) return .{ .out = out, .carry_pos = 0, .carry_len = rc_rem, .carry_orig = carry_orig };
+                const b_rem = b_len - bi;
+                @memcpy(carry_buf[rc_rem .. rc_rem + b_rem], body[blk_off + bi .. blk_off + b_len]);
+                return .{ .out = out, .carry_pos = 0, .carry_len = rc_rem + b_rem, .carry_orig = blk_orig };
+            }
+            var rem_b: [16]T = undefined;
+            const rb_len = 8 + (b_len - bi_in);
+            Small.mergeBranchless(vc[0..8], body[blk_off + bi_in .. blk_off + b_len], rem_b[0..rb_len]);
+            var ci = ci_in;
+            var rbi: usize = 0;
+            while (ci < c_len and rbi < rb_len and (winner_is_blk or !(stop_val < rem_b[rbi]))) : (out += 1) {
+                const take_a = !(rem_b[rbi] < carry_buf[c_pos + ci]);
+                body[out] = if (take_a) carry_buf[c_pos + ci] else rem_b[rbi];
+                ci += @intFromBool(take_a); rbi += @intFromBool(!take_a);
+            }
+            while (!winner_is_blk and rbi < rb_len and !(stop_val < rem_b[rbi])) : ({ rbi += 1; out += 1; }) body[out] = rem_b[rbi];
+            const rb_rem = rb_len - rbi;
+            if (winner_is_blk) {
+                @memcpy(carry_buf[0..rb_rem], rem_b[rbi..rb_len]);
+                return .{ .out = out, .carry_pos = 0, .carry_len = rb_rem, .carry_orig = blk_orig };
+            }
+            assert(c_pos + ci >= rb_rem);
+            const new_pos = c_pos + ci - rb_rem;
+            @memcpy(carry_buf[new_pos .. c_pos + ci], rem_b[rbi..rb_len]);
+            return .{ .out = out, .carry_pos = new_pos, .carry_len = rb_rem + (c_len - ci), .carry_orig = carry_orig };
         }
 
         fn computeRotateSplit(data: []const T, lo: usize, mid: usize, hi: usize) struct { a: usize, b: usize } {

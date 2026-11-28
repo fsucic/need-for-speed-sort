@@ -103,16 +103,15 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             scratch: ScratchMem align(P.cache_line_bytes) = undefined,
         };
 
-        pub const WorkspaceBody = extern union {
-            general: GeneralState,
-            run_merge: [P.run_merge_keys]T,
+        pub const WorkspaceBody = extern struct {
+            general: GeneralState = .{},
         };
 
-        /// Fixed-size compact workspace (<= 896 KiB) with hot metadata placed FIRST so small
-        /// sorts touch minimal OS pages, and a phase-exclusive 832 KiB `run_merge` overlay.
+        /// Fixed-size compact workspace (664.8 KiB <= 896 KiB) with hot metadata placed FIRST so small
+        /// sorts touch minimal OS pages; all merges (incl. 10M-100M in-place block merges) fit in 528 KiB scratch.
         pub const Workspace = extern struct {
             canary_head: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
-            body: WorkspaceBody align(P.cache_line_bytes) = .{ .general = .{} },
+            body: WorkspaceBody align(P.cache_line_bytes) = .{},
             canary_tail: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
 
             pub fn initCanaries(self: *Workspace) void {
@@ -123,20 +122,10 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 assert(self.canary_tail[0] == P.canary_magic_u64);
             }
 
-            pub fn restoreMidCanary(self: *Workspace) void {
-                @memset(&self.body.general.canary_mid, P.canary_magic_u64);
-                assert(self.canary_head[0] == P.canary_magic_u64);
-                assert(self.canary_tail[0] == P.canary_magic_u64);
-            }
-
-            pub fn assertOuterCanariesIntact(self: *const Workspace) void {
-                for (self.canary_head) |w| assert(w == P.canary_magic_u64);
-                for (self.canary_tail) |w| assert(w == P.canary_magic_u64);
-            }
-
             pub fn assertCanariesIntact(self: *const Workspace) void {
-                self.assertOuterCanariesIntact();
+                for (self.canary_head) |w| assert(w == P.canary_magic_u64);
                 for (self.body.general.canary_mid) |w| assert(w == P.canary_magic_u64);
+                for (self.canary_tail) |w| assert(w == P.canary_magic_u64);
             }
         };
 
@@ -166,9 +155,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 ws.assertCanariesIntact();
                 return;
             }
-            if (Runs.tryNaturalRuns(active, &ws.body.run_merge, ws, sortSubrangeEntry)) {
-                ws.assertOuterCanariesIntact();
-                ws.restoreMidCanary();
+            if (Runs.tryNaturalRuns(active, &ws.body.general.scratch.full, ws, sortSubrangeEntry)) {
                 ws.assertCanariesIntact();
                 return;
             }

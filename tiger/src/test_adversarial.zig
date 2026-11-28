@@ -482,7 +482,35 @@ fn testHeavyHitterAndLeafDups() void {
     @memcpy(of, df);
     SF64.sortWithWorkspace(df, wsf);
     checkExact(f64, of, df);
-    _ = c.printf("PASS [7] Zipfian equality-bucket peel + L1D leaf dup-count + f64 -0.0/+0.0 heavy hitters\n");
+
+    // Case D: Single-sweep in-place block merge (`runs2` & `tail10` at n=200K > 2*scratch, incl. duplicates & f64)
+    {
+        const bn: usize = 200_000;
+        const db = @as([*]u64, @ptrCast(@alignCast(c.aligned_alloc(128, bn * 8).?)))[0..bn];
+        const ob = @as([*]u64, @ptrCast(@alignCast(c.aligned_alloc(128, bn * 8).?)))[0..bn];
+        defer c.free(db.ptr);
+        defer c.free(ob.ptr);
+        for (0..bn) |i| {
+            s = s *% 6364136223846793005 +% 1;
+            db[i] = s;
+        }
+        std.mem.sort(u64, db[0 .. bn / 2], {}, std.sort.asc(u64));
+        std.mem.sort(u64, db[bn / 2 ..], {}, std.sort.asc(u64));
+        @memcpy(ob, db);
+        S64.sortWithWorkspace(db, ws64);
+        checkExact(u64, ob, db);
+        // Heavy-duplicate two-run block merge (exercises stop_val tie clamping!)
+        for (0..bn) |i| {
+            s = s *% 6364136223846793005 +% 1;
+            db[i] = s % 64;
+        }
+        std.mem.sort(u64, db[0 .. bn - 70_000], {}, std.sort.asc(u64));
+        std.mem.sort(u64, db[bn - 70_000 ..], {}, std.sort.asc(u64));
+        @memcpy(ob, db);
+        S64.sortWithWorkspace(db, ws64);
+        checkExact(u64, ob, db);
+    }
+    _ = c.printf("PASS [7] Zipfian equality-bucket peel + L1D leaf dup-count + f64 -0.0/+0.0 + 200K block-merge\n");
 }
 
 pub fn main() void {

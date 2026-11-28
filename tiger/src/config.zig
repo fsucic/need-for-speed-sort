@@ -78,11 +78,6 @@ pub fn DerivedParams(comptime T: type, comptime geom: CacheGeometry) type {
             placement_slots_max + placement_guard_slots + placement_overflow_max,
         );
 
-        /// Phase-exclusive run-merge buffer overlaid over general workspace (832 KiB <= 896 KiB cap):
-        /// holds >= 106,496 u64s so `tail10 1M` (100K tail) merges in one pass with zero rotations!
-        pub const run_merge_bytes: u32 = 832 * 1024;
-        pub const run_merge_keys: u32 = run_merge_bytes / key_bytes;
-
         /// Counting / 2-pass LSD u16 digit tables (shared inside 528 KiB ScratchMem union):
         /// 32,768 bins covers up to 30-bit integer spans (1B values) in just 128 KiB!
         pub const count_bins_max: u32 = 8192;
