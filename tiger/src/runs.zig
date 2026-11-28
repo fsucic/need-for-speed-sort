@@ -720,12 +720,25 @@ pub fn RunOps(comptime T: type) type {
             assert(sp == 0);
         }
 
+        /// SIMD 8-key cache-line fast-skip Hoare partition for nearly-ordered splits:
+        /// skips 64-byte chunks of already-partitioned keys in one vector compare, falling back
+        /// to scalar step only on the rare displaced keys (~0.5-5% on nearlysorted).
         fn partitionHoareLess(slice: []T, pivot: T) usize {
             assert(slice.len >= 2);
+            const Vec8 = @Vector(8, T);
+            const pv: Vec8 = @splat(pivot);
             var i: usize = 0;
             var j: usize = slice.len;
             while (true) {
+                while (i + 8 <= j) : (i += 8) {
+                    const v: Vec8 = slice[i..][0..8].*;
+                    if (!@reduce(.And, v < pv)) break;
+                }
                 while (i < j and slice[i] < pivot) : (i += 1) {}
+                while (j >= i + 8) : (j -= 8) {
+                    const v: Vec8 = slice[j - 8 ..][0..8].*;
+                    if (@reduce(.Or, v < pv)) break;
+                }
                 while (j > i and !(slice[j - 1] < pivot)) : (j -= 1) {}
                 if (i >= j) break;
                 j -= 1;

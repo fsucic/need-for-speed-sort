@@ -247,10 +247,62 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             assert(!(slice[slice.len - 1] < slice[0]));
         }
 
+        /// Branchless BlockQuicksort partition (`arXiv:1604.06697`) for whole-leaf outlier peeling.
         fn partitionLeafCut(comptime inclusive: bool, slice: []T, pivot: T) usize {
             assert(slice.len > 0);
-            var i: usize = 0;
-            var j: usize = slice.len;
+            const B: usize = 64;
+            var off_l: [B]u8 = undefined;
+            var off_r: [B]u8 = undefined;
+            var l: usize = 0;
+            var r: usize = slice.len;
+            var start_l: usize = 0;
+            var num_l: usize = 0;
+            var start_r: usize = 0;
+            var num_r: usize = 0;
+            while (r - l >= 2 * B) {
+                if (num_l == 0) {
+                    start_l = 0;
+                    for (0..B) |k| {
+                        off_l[num_l] = @intCast(k);
+                        const ok = if (comptime inclusive) slice[l + k] <= pivot else slice[l + k] < pivot;
+                        num_l += @intFromBool(!ok);
+                    }
+                    if (num_l == 0) {
+                        l += B;
+                        continue;
+                    }
+                }
+                if (num_r == 0) {
+                    start_r = 0;
+                    const rb = r - B;
+                    for (0..B) |k| {
+                        off_r[num_r] = @intCast(k);
+                        const ok = if (comptime inclusive) slice[rb + k] <= pivot else slice[rb + k] < pivot;
+                        num_r += @intFromBool(ok);
+                    }
+                    if (num_r == 0) {
+                        r -= B;
+                        continue;
+                    }
+                }
+                const swaps = @min(num_l, num_r);
+                const rb = r - B;
+                for (0..swaps) |t| {
+                    const il = l + off_l[start_l + t];
+                    const ir = rb + off_r[start_r + t];
+                    const tmp = slice[il];
+                    slice[il] = slice[ir];
+                    slice[ir] = tmp;
+                }
+                num_l -= swaps;
+                num_r -= swaps;
+                start_l += swaps;
+                start_r += swaps;
+                if (num_l == 0) l += B;
+                if (num_r == 0) r -= B;
+            }
+            var i: usize = l;
+            var j: usize = r;
             while (true) {
                 while (i < j and (if (comptime inclusive) slice[i] <= pivot else slice[i] < pivot)) : (i += 1) {}
                 while (j > i and !(if (comptime inclusive) slice[j - 1] <= pivot else slice[j - 1] < pivot)) : (j -= 1) {}

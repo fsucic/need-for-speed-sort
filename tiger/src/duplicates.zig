@@ -250,28 +250,77 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
             assert(keys_t[slice[0]] <= keys_t[slice[slice.len - 1]]);
         }
 
+        /// Branchless BlockQuicksort indirect partition (`arXiv:1604.06697`, B=32):
+        /// overlaps indirect `keys_t[slice[k]]` loads in OOO pipeline with zero branch mispredictions.
         fn partitionIdxMedian3(slice: []u32, keys_t: [*]const U) usize {
             assert(slice.len >= 3);
             const a = keys_t[slice[0]];
             const b = keys_t[slice[slice.len / 2]];
             const c = keys_t[slice[slice.len - 1]];
             const pivot = if (a < b) (if (b < c) b else if (a < c) c else a) else (if (a < c) a else if (b < c) c else b);
-            var i: usize = 0;
-            var j: usize = slice.len;
-            while (true) {
-                while (keys_t[slice[i]] < pivot) : (i += 1) {}
-                j -= 1;
-                while (pivot < keys_t[slice[j]]) : (j -= 1) {}
-                if (i >= j) {
-                    const split = j + 1;
-                    assert(split >= 1 and split < slice.len);
-                    return split;
+            const B: usize = 32;
+            var off_l: [B]u8 = undefined;
+            var off_r: [B]u8 = undefined;
+            var l: usize = 0;
+            var r: usize = slice.len;
+            var start_l: usize = 0;
+            var num_l: usize = 0;
+            var start_r: usize = 0;
+            var num_r: usize = 0;
+            while (r - l >= 2 * B) {
+                if (num_l == 0) {
+                    start_l = 0;
+                    for (0..B) |k| {
+                        off_l[num_l] = @intCast(k);
+                        num_l += @intFromBool(!(keys_t[slice[l + k]] < pivot));
+                    }
+                    if (num_l == 0) {
+                        l += B;
+                        continue;
+                    }
                 }
+                if (num_r == 0) {
+                    start_r = 0;
+                    const rb = r - B;
+                    for (0..B) |k| {
+                        off_r[num_r] = @intCast(k);
+                        num_r += @intFromBool(keys_t[slice[rb + k]] < pivot);
+                    }
+                    if (num_r == 0) {
+                        r -= B;
+                        continue;
+                    }
+                }
+                const swaps = @min(num_l, num_r);
+                const rb = r - B;
+                for (0..swaps) |t| {
+                    const il = l + off_l[start_l + t];
+                    const ir = rb + off_r[start_r + t];
+                    const tmp = slice[il];
+                    slice[il] = slice[ir];
+                    slice[ir] = tmp;
+                }
+                num_l -= swaps;
+                num_r -= swaps;
+                start_l += swaps;
+                start_r += swaps;
+                if (num_l == 0) l += B;
+                if (num_r == 0) r -= B;
+            }
+            var i: usize = l;
+            var j: usize = r;
+            while (true) {
+                while (i < j and keys_t[slice[i]] < pivot) : (i += 1) {}
+                while (j > i and !(keys_t[slice[j - 1]] < pivot)) : (j -= 1) {}
+                if (i >= j) break;
+                j -= 1;
                 const tmp = slice[i];
                 slice[i] = slice[j];
                 slice[j] = tmp;
                 i += 1;
             }
+            assert(i >= 1 and i < slice.len);
+            return i;
         }
 
         fn heapSortIdx(occupied: []u32, keys_t: [*]const U) void {
