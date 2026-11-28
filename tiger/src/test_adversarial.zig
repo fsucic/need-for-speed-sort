@@ -400,7 +400,32 @@ fn testOffGridAndFableRegressions() void {
         SI64.sortWithWorkspace(di, wsi);
         checkExact(i64, oi, di);
     }
-    _ = c.printf("PASS [6] Fable off-grid cliffs (104K..200K sosd_dense) + clustered u32 + dense u16 65535/65536/65537 overflow\n");
+    // Leaf outlier peeling boundaries (n=10000): identical sample + hidden extremes, cutoff equality, signed i64 extrema
+    {
+        const ln: usize = 10_000;
+        const raw_l = c.aligned_alloc(128, ln * 8).?;
+        const orig_l = c.aligned_alloc(128, ln * 8).?;
+        defer c.free(raw_l);
+        defer c.free(orig_l);
+        const dl = @as([*]u64, @ptrCast(@alignCast(raw_l)))[0..ln];
+        const ol = @as([*]u64, @ptrCast(@alignCast(orig_l)))[0..ln];
+        // Case A: identical sample + single hidden low & high extremes
+        @memset(dl, 1_000_000);
+        dl[3] = 0;
+        dl[ln - 3] = std.math.maxInt(u64);
+        @memcpy(ol, dl);
+        S64.sortWithWorkspace(dl, ws64);
+        checkExact(u64, ol, dl);
+        // Case B: heavytail with values hitting exact cutoffs + empty low tail
+        for (0..ln) |i| {
+            prng +%= 0x9e3779b97f4a7c15;
+            dl[i] = if (i % 97 == 0) (std.math.maxInt(u64) - (prng % 1024)) else (prng % 100_000);
+        }
+        @memcpy(ol, dl);
+        S64.sortWithWorkspace(dl, ws64);
+        checkExact(u64, ol, dl);
+    }
+    _ = c.printf("PASS [6] Fable off-grid cliffs + clustered u32 + dense u16 overflow + leaf outlier peel edges\n");
 }
 
 pub fn main() void {

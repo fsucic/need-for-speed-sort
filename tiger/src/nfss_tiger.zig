@@ -162,13 +162,86 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             if (data.len >= 1024 and Dups.tryCountRepeated(data, makeDupScratch(ws))) return;
             if (data.len <= P.leaf_keys_max) {
                 const ex = scanExtrema(data);
-                if (ex.lo != ex.hi) Leaves.finishLeaf(data, ex.lo, ex.hi, makeLeafScratch(ws), true);
+                if (ex.lo != ex.hi) {
+                    if ((comptime Ops.is_float) or data.len < 1024 or !tryPeelAndFinishLeaf(data, ex.lo, ex.hi, ws)) {
+                        Leaves.finishLeaf(data, ex.lo, ex.hi, makeLeafScratch(ws), true);
+                    }
+                }
                 assert(!(data[data.len - 1] < data[0]));
                 return;
             }
             const sample = analyzeSample(data);
             startLargeSort(data, sample, ws);
             assert(!(data[data.len - 1] < data[0]));
+        }
+
+        /// Whole-leaf integer outlier peeling (`n in [1024, leaf_keys_max]`): samples 96 keys and peels
+        /// extreme tails whenever the [4..91] center spans < 1/64th of `[ex_lo, ex_hi]`, exposing
+        /// tight counting/2-pass LSD leaves on heavytail/sentinel/lognormal 10K without recursion.
+        fn tryPeelAndFinishLeaf(data: []T, ex_lo: T, ex_hi: T, ws: *Workspace) bool {
+            assert(data.len >= 1024 and data.len <= P.leaf_keys_max and ex_lo < ex_hi);
+            var sample: [96]T align(64) = undefined;
+            const stride = data.len / sample.len;
+            var rng: u32 = 73;
+            for (0..sample.len) |i| {
+                sample[i] = data[i * stride + keys.jitteredOffset(&rng, stride)];
+            }
+            Small.iterativeIntroSort(&sample);
+            const a = sample[4];
+            const b = sample[sample.len - 5];
+            const width = Ops.distance(b, a);
+            const total_span = Ops.distance(ex_hi, ex_lo);
+            if (width >= total_span / 64) return false;
+
+            const pad = width / 8;
+            const lo_delta = @min(pad, Ops.distance(a, ex_lo));
+            const hi_delta = @min(pad, Ops.distance(ex_hi, b));
+            const lo_cut = Ops.fromSortable(Ops.toSortable(a) - lo_delta);
+            const hi_cut = Ops.fromSortable(Ops.toSortable(b) + hi_delta);
+            assert(ex_lo <= lo_cut and lo_cut <= hi_cut and hi_cut <= ex_hi);
+
+            const left: usize = if (lo_cut > ex_lo) partitionLeafCut(false, data, lo_cut) else 0;
+            const right: usize = if (hi_cut < ex_hi) left + partitionLeafCut(true, data[left..], hi_cut) else data.len;
+            if (left == 0 and right == data.len) return false;
+
+            const ls = makeLeafScratch(ws);
+            finishPeeledSlice(data[0..left], null, ls);
+            if (right - left > 1 and lo_cut < hi_cut) {
+                finishPeeledSlice(data[left..right], .{ .lo = lo_cut, .hi = hi_cut }, ls);
+            }
+            finishPeeledSlice(data[right..], null, ls);
+            assert(!(data[data.len - 1] < data[0]));
+            return true;
+        }
+
+        fn finishPeeledSlice(slice: []T, known_bounds: ?Bounds, ls: Leaves.LeafScratch) void {
+            assert(slice.len <= P.leaf_keys_max);
+            if (slice.len <= 1) return;
+            if (slice.len <= 64) {
+                Small.sortSmall(slice);
+                return;
+            }
+            const b = known_bounds orelse scanExtrema(slice);
+            if (b.lo < b.hi) Leaves.finishLeaf(slice, b.lo, b.hi, ls, true);
+            assert(!(slice[slice.len - 1] < slice[0]));
+        }
+
+        fn partitionLeafCut(comptime inclusive: bool, slice: []T, pivot: T) usize {
+            assert(slice.len > 0);
+            var i: usize = 0;
+            var j: usize = slice.len;
+            while (true) {
+                while (i < j and (if (comptime inclusive) slice[i] <= pivot else slice[i] < pivot)) : (i += 1) {}
+                while (j > i and !(if (comptime inclusive) slice[j - 1] <= pivot else slice[j - 1] < pivot)) : (j -= 1) {}
+                if (i >= j) break;
+                j -= 1;
+                const tmp = slice[i];
+                slice[i] = slice[j];
+                slice[j] = tmp;
+                i += 1;
+            }
+            assert(i == j and i <= slice.len);
+            return i;
         }
 
         /// Direct linear counting sort for dense non-leaf integer buckets:
