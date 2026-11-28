@@ -47,7 +47,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
         };
 
         pub const LeafScratchMem = extern struct {
-            items: [P.leaf_items_cap]T,
+            items: [P.leaf_items_cap + 16]T,
             digit_lo: [P.digit_bins_max]u16,
             digit_hi: [P.digit_bins_max]u16,
             offsets_primary: [P.count_bins_max + 1]u16,
@@ -269,8 +269,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             assert(sp.* <= P.work_stack_capacity);
         }
 
-        /// Dispatches child buckets directly into `ws.work_stack` with zero stack-buffer allocation.
-        /// Places the largest pushed child at the bottom of this wave (`base_sp`) to bound stack depth.
+        /// Dispatches child buckets directly into `ws.work_stack` using 1-div Bresenham bounds.
         fn dispatchChildren(
             data: []T,
             parent: WorkItem,
@@ -283,23 +282,35 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             const stall_limit = parent.len - parent.len / 20;
             const leaf_sc = makeLeafScratch(ws);
             const base_sp = sp.*;
+            const use_step = (comptime !Ops.is_float) and iv.use_mulh;
+            var stepper: Iv.MulhStepper = if (use_step) Iv.MulhStepper.init(iv.recip) else undefined;
+            var prev_off: Ops.Unsigned = 0;
 
             for (0..res.total_buckets) |b| {
+                const is_core = !parent.sampled or (b > 0 and b + 1 < res.total_buckets);
+                const next_off: Ops.Unsigned = if (use_step and is_core) stepper.nextCeil() else prev_off;
                 const c_start = parent.start + ws.bucket_starts[b];
                 const c_len = ws.bucket_starts[b + 1] - ws.bucket_starts[b];
-                if (c_len <= 1) continue;
-                const child_slice = data[c_start .. c_start + c_len];
-                if (c_len <= 64) {
-                    Small.sortSmall(child_slice);
-                    continue;
+                if (c_len > 1) {
+                    const child_slice = data[c_start .. c_start + c_len];
+                    if (c_len <= 64) {
+                        Small.sortSmall(child_slice);
+                    } else {
+                        const bounds = if (use_step and is_core) blk: {
+                            const core_b: u32 = if (parent.sampled) @intCast(b - 1) else @intCast(b);
+                            const cb = iv.childBoundsFast(core_b, prev_off, next_off);
+                            break :blk Bounds{ .lo = cb.lo, .hi = cb.hi };
+                        } else computeChildRange(parent, iv, res, @intCast(b), child_slice);
+                        if (bounds.lo != bounds.hi or ((comptime Ops.is_float) and !Leaves.isHomogeneous(child_slice))) {
+                            if (c_len <= P.leaf_keys_max) {
+                                Leaves.finishLeaf(child_slice, bounds.lo, bounds.hi, leaf_sc, true);
+                            } else {
+                                enqueueLargeChild(child_slice, c_start, parent, bounds.lo, bounds.hi, stall_limit, ws, sp);
+                            }
+                        }
+                    }
                 }
-                const bounds = computeChildRange(parent, iv, res, @intCast(b), child_slice);
-                if (bounds.lo == bounds.hi and ((comptime !Ops.is_float) or Leaves.isHomogeneous(child_slice))) continue;
-                if (c_len <= P.leaf_keys_max) {
-                    Leaves.finishLeaf(child_slice, bounds.lo, bounds.hi, leaf_sc, true);
-                    continue;
-                }
-                enqueueLargeChild(child_slice, c_start, parent, bounds.lo, bounds.hi, stall_limit, ws, sp);
+                if (use_step and is_core) prev_off = next_off;
             }
             prioritizeLargestWave(ws, base_sp, sp.*);
             assert(sp.* <= P.work_stack_capacity);

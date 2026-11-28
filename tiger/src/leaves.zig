@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const keys = @import("keys.zig");
 const KeyOps = keys.KeyOps;
@@ -55,9 +56,9 @@ pub fn LeafFinishers(
             leaf_stack: *[leaf_stack_capacity]LeafFrame,
         };
 
-        /// Emits sorted keys directly from exact singleton u16 counts when `span < min(4*n, digit_bins_max)`.
+        /// Emits sorted keys via branchless 0/1/2-count expansion when `span < min(4*n, digit_bins_max)`.
         pub fn trySingletonCount(data: []T, low: T, high: T, ls: LeafScratch) bool {
-            assert(data.len >= 2 and data.len <= std.math.maxInt(u16));
+            assert(data.len >= 2 and data.len <= std.math.maxInt(u16) and ls.leaf_items.len >= data.len + 2);
             if (comptime Ops.is_float) return false;
             const span = Ops.distance(high, low);
             const max_span = @min(data.len * 4, @as(usize, digit_bins_max));
@@ -68,21 +69,27 @@ pub fn LeafFinishers(
             const counts = ls.digit_lo[0..bins];
             @memset(counts, 0);
             countSingleton4xNoAlias(data.ptr, data.len, low, counts.ptr);
-
-            var out: usize = 0;
-            for (0..bins) |b| {
-                const c: usize = counts[b];
-                if (c == 1) {
-                    data[out] = Ops.addOffset(low, @intCast(b));
-                    out += 1;
-                } else if (c > 1) {
-                    const val = Ops.addOffset(low, @intCast(b));
-                    @memset(data[out .. out + c], val);
-                    out += c;
-                }
-            }
-            assert(out == data.len and !(data[data.len - 1] < data[0]));
+            expandSingletonBranchless(ls.leaf_items.ptr, data.len, low, counts);
+            @memcpy(data, ls.leaf_items[0..data.len]);
+            assert(!(data[data.len - 1] < data[0]));
             return true;
+        }
+
+        fn expandSingletonBranchless(noalias dst: [*]T, n: usize, low: T, counts: []const u16) void {
+            assert(n >= 2 and counts.len >= 1);
+            var out: usize = 0;
+            for (counts, 0..) |c_u16, b| {
+                const c: usize = c_u16;
+                const val = Ops.addOffset(low, @intCast(b));
+                dst[out] = val;
+                dst[out + 1] = val;
+                if (c > 2) {
+                    @branchHint(.unlikely);
+                    @memset(dst[out + 2 .. out + c], val);
+                }
+                out += c;
+            }
+            assert(out == n);
         }
 
         fn countSingleton4xNoAlias(noalias src: [*]const T, n: usize, low: T, noalias counts: [*]u16) void {
@@ -121,11 +128,55 @@ pub fn LeafFinishers(
             @memset(hi_off, 0);
             const lo_mask: Ops.Unsigned = @as(Ops.Unsigned, @intCast(lo_bins - 1));
             countDigitHistNoAlias(data.ptr, data.len, low, lo_bits, lo_mask, lo_off.ptr, hi_off.ptr);
-            exclusiveScanU16(lo_off);
-            exclusiveScanU16(hi_off);
-            scatterDigitPassesNoAlias(data.ptr, ls.leaf_items.ptr, data.len, low, lo_bits, lo_mask, lo_off.ptr, hi_off.ptr);
+            const d0 = Ops.distance(data[0], low);
+            if (lo_off[@intCast(d0 & lo_mask)] == data.len) {
+                exclusiveScanU16(hi_off);
+                scatterSingleDigitNoAlias(true, data.ptr, ls.leaf_items.ptr, data.len, low, lo_bits, lo_mask, hi_off.ptr);
+                @memcpy(data, ls.leaf_items[0..data.len]);
+            } else if (hi_off[@intCast(d0 >> lo_bits)] == data.len) {
+                exclusiveScanU16(lo_off);
+                scatterSingleDigitNoAlias(false, data.ptr, ls.leaf_items.ptr, data.len, low, lo_bits, lo_mask, lo_off.ptr);
+                @memcpy(data, ls.leaf_items[0..data.len]);
+            } else {
+                exclusiveScanU16(lo_off);
+                exclusiveScanU16(hi_off);
+                scatterDigitPassesNoAlias(data.ptr, ls.leaf_items.ptr, data.len, low, lo_bits, lo_mask, lo_off.ptr, hi_off.ptr);
+            }
             assert(!(data[data.len - 1] < data[0]));
             return true;
+        }
+
+        fn scatterSingleDigitNoAlias(
+            comptime use_hi: bool,
+            noalias src: [*]const T,
+            noalias dst: [*]T,
+            n: usize,
+            low: T,
+            lo_bits: Ops.ShiftInt,
+            lo_mask: Ops.Unsigned,
+            noalias offs: [*]u16,
+        ) void {
+            assert(n >= 2);
+            var i: usize = 0;
+            while (i + 4 <= n) : (i += 4) {
+                inline for (0..4) |k| {
+                    const x = src[i + k];
+                    const d = Ops.distance(x, low);
+                    const b: usize = @intCast(if (comptime use_hi) d >> lo_bits else d & lo_mask);
+                    const p = offs[b];
+                    offs[b] = p + 1;
+                    dst[p] = x;
+                }
+            }
+            while (i < n) : (i += 1) {
+                const x = src[i];
+                const d = Ops.distance(x, low);
+                const b: usize = @intCast(if (comptime use_hi) d >> lo_bits else d & lo_mask);
+                const p = offs[b];
+                offs[b] = p + 1;
+                dst[p] = x;
+            }
+            assert(i == n);
         }
 
         fn countDigitHistNoAlias(
@@ -284,7 +335,15 @@ pub fn LeafFinishers(
             const spill_count = spilled orelse return .retry_split;
             const placed = data.len - spill_count;
             assert(placed >= 3 and bitmapPopcount(bitmap) == placed);
-            drainPlacementWin3NoAlias(data.ptr, placed, ls.items.ptr, bitmap.ptr, word_count);
+            if (comptime builtin.cpu.arch == .x86_64) {
+                if (placed * 4 <= slot_count) {
+                    drainPlacementCarryNoAlias(data.ptr, placed, ls.items.ptr, bitmap.ptr, word_count);
+                } else {
+                    drainPlacementWin3NoAlias(data.ptr, placed, ls.items.ptr, bitmap.ptr, word_count);
+                }
+            } else {
+                drainPlacementWin3NoAlias(data.ptr, placed, ls.items.ptr, bitmap.ptr, word_count);
+            }
             if (spill_count > 0) mergeOverflowRight(data, placed, ls.overflow[0..spill_count]);
             assert(!(data[data.len - 1] < data[0]));
             return .sorted;
@@ -310,26 +369,34 @@ pub fn LeafFinishers(
         ) ?usize {
             assert(n >= 4);
             var spilled: usize = 0;
-            const q: usize = n / 4;
-            for (0..q) |i| {
-                const x0 = data[i];
-                const x1 = data[i + q];
-                const x2 = data[i + 2 * q];
-                const x3 = data[i + 3 * q];
-                const b0 = if (comptime use_mulh) im.mapMulh(x0) else im.mapShift(x0);
-                const b1 = if (comptime use_mulh) im.mapMulh(x1) else im.mapShift(x1);
-                const b2 = if (comptime use_mulh) im.mapMulh(x2) else im.mapShift(x2);
-                const b3 = if (comptime use_mulh) im.mapMulh(x3) else im.mapShift(x3);
-                if (!placeOneSpill(T, x0, b0, slots, bitmap, overflow, &spilled, max_spill)) return null;
-                if (!placeOneSpill(T, x1, b1, slots, bitmap, overflow, &spilled, max_spill)) return null;
-                if (!placeOneSpill(T, x2, b2, slots, bitmap, overflow, &spilled, max_spill)) return null;
-                if (!placeOneSpill(T, x3, b3, slots, bitmap, overflow, &spilled, max_spill)) return null;
-            }
-            var i: usize = q * 4;
-            while (i < n) : (i += 1) {
-                const x = data[i];
-                const b = if (comptime use_mulh) im.mapMulh(x) else im.mapShift(x);
-                if (!placeOneSpill(T, x, b, slots, bitmap, overflow, &spilled, max_spill)) return null;
+            if (comptime builtin.cpu.arch == .x86_64) {
+                for (0..n) |i| {
+                    const x = data[i];
+                    const b = if (comptime use_mulh) im.mapMulh(x) else im.mapShift(x);
+                    if (!placeOneSpill(T, x, b, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                }
+            } else {
+                const q: usize = n / 4;
+                for (0..q) |i| {
+                    const x0 = data[i];
+                    const x1 = data[i + q];
+                    const x2 = data[i + 2 * q];
+                    const x3 = data[i + 3 * q];
+                    const b0 = if (comptime use_mulh) im.mapMulh(x0) else im.mapShift(x0);
+                    const b1 = if (comptime use_mulh) im.mapMulh(x1) else im.mapShift(x1);
+                    const b2 = if (comptime use_mulh) im.mapMulh(x2) else im.mapShift(x2);
+                    const b3 = if (comptime use_mulh) im.mapMulh(x3) else im.mapShift(x3);
+                    if (!placeOneSpill(T, x0, b0, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(T, x1, b1, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(T, x2, b2, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(T, x3, b3, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                }
+                var i: usize = q * 4;
+                while (i < n) : (i += 1) {
+                    const x = data[i];
+                    const b = if (comptime use_mulh) im.mapMulh(x) else im.mapShift(x);
+                    if (!placeOneSpill(T, x, b, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                }
             }
             assert(spilled <= max_spill);
             return spilled;
@@ -385,7 +452,7 @@ pub fn LeafFinishers(
             const spill_count = scatterPlacementFloatNoAlias(data.ptr, data.len, iv, u_slots, bitmap.ptr, u_ovf, max_spill) orelse return .retry_split;
             const placed = data.len - spill_count;
             assert(placed >= 3 and bitmapPopcount(bitmap) == placed);
-            drainPlacementWin3FloatNoAlias(data.ptr, placed, u_slots, bitmap.ptr, word_count);
+            drainPlacementCarryFloatNoAlias(data.ptr, placed, u_slots, bitmap.ptr, word_count);
             if (spill_count > 0) {
                 for (0..spill_count) |k| ls.overflow[k] = Ops.fromSortable(u_ovf[k]);
                 mergeOverflowRight(data, placed, ls.overflow[0..spill_count]);
@@ -449,7 +516,60 @@ pub fn LeafFinishers(
             assert(!(data[data.len - 1] < data[0]));
         }
 
-        /// Hoisted 3-register branchless sliding-window bitmap drain (integer keys, `noalias`).
+        /// Seeded 1-register carry-max bitmap drain (zero `out > 0` check, 1 cmp + 2 cmov per key).
+        fn drainPlacementCarryNoAlias(
+            noalias data: [*]T,
+            placed: usize,
+            noalias slots: [*]const T,
+            noalias bitmap: [*]const u64,
+            word_count: usize,
+        ) void {
+            assert(placed >= 3 and word_count > 0);
+            var w: usize = 0;
+            var bits: u64 = 0;
+            while (bits == 0) {
+                assert(w < word_count);
+                bits = bitmap[w];
+                w += 1;
+            }
+            const first = slots[((w - 1) << 6) + @ctz(bits)];
+            bits &= bits - 1;
+            while (bits == 0) {
+                assert(w < word_count);
+                bits = bitmap[w];
+                w += 1;
+            }
+            const second = slots[((w - 1) << 6) + @ctz(bits)];
+            bits &= bits - 1;
+            data[0] = if (second < first) second else first;
+            var carry = if (second < first) first else second;
+            var out: usize = 1;
+            var cur_base: usize = (w - 1) << 6;
+            while (true) {
+                while (bits != 0) : (bits &= bits - 1) {
+                    const x = slots[cur_base + @ctz(bits)];
+                    const below = x < carry;
+                    const emit = if (below) x else carry;
+                    carry = if (below) carry else x;
+                    if (emit < data[out - 1]) {
+                        @branchHint(.unlikely);
+                        insertDeep(T, data, out, emit);
+                    } else {
+                        data[out] = emit;
+                    }
+                    out += 1;
+                }
+                if (w >= word_count) break;
+                bits = bitmap[w];
+                cur_base = w << 6;
+                w += 1;
+            }
+            data[out] = carry;
+            assert(out + 1 == placed);
+        }
+
+        /// Hoisted 3-register branchless sliding-window bitmap drain for moderate/clustered loads
+        /// (`alpha > 0.25`): absorbs distance 1..3 probing collisions in registers with 0 mispredicts!
         fn drainPlacementWin3NoAlias(
             noalias data: [*]T,
             placed: usize,
@@ -472,7 +592,18 @@ pub fn LeafFinishers(
                 }
                 const x = slots[((w - 1) << 6) + @ctz(bits)];
                 bits &= bits - 1;
-                seedWindow3(T, &p3, &p2, &p1, seen, x);
+                if (seen == 0) {
+                    p1 = x;
+                } else if (seen == 1) {
+                    p2 = if (p1 < x) p1 else x;
+                    p1 = if (p1 < x) x else p1;
+                } else {
+                    const l1 = if (p1 < x) p1 else x;
+                    const h1 = if (p1 < x) x else p1;
+                    p3 = if (p2 < l1) p2 else l1;
+                    p2 = if (p2 < l1) l1 else p2;
+                    p1 = h1;
+                }
             }
             var out: usize = 0;
             var cur_base: usize = (w - 1) << 6;
@@ -486,17 +617,14 @@ pub fn LeafFinishers(
                     if (!(lo2 < p3)) {
                         @branchHint(.likely);
                         data[out] = p3;
-                        out += 1;
                         p3 = lo2;
-                        p2 = hi2;
-                        p1 = hi1;
                     } else {
                         @branchHint(.unlikely);
                         insertDeep(T, data, out, lo2);
-                        out += 1;
-                        p2 = hi2;
-                        p1 = hi1;
                     }
+                    out += 1;
+                    p2 = hi2;
+                    p1 = hi1;
                 }
                 if (w >= word_count) break;
                 bits = bitmap[w];
@@ -509,8 +637,8 @@ pub fn LeafFinishers(
             assert(out + 3 == placed);
         }
 
-        /// Hoisted 3-register integer drain for floats stored as sortable unsigned words (`noalias`).
-        fn drainPlacementWin3FloatNoAlias(
+        /// Seeded 1-register carry-max integer drain for floats stored as sortable unsigned words.
+        fn drainPlacementCarryFloatNoAlias(
             noalias data: [*]T,
             placed: usize,
             noalias u_slots: [*]const Ops.Unsigned,
@@ -520,72 +648,48 @@ pub fn LeafFinishers(
             const U = Ops.Unsigned;
             assert(placed >= 3 and word_count > 0);
             const u_data: [*]U = @ptrCast(data);
-            var p3: U = undefined;
-            var p2: U = undefined;
-            var p1: U = undefined;
             var w: usize = 0;
             var bits: u64 = 0;
-            var seen: u32 = 0;
-            while (seen < 3) : (seen += 1) {
-                while (bits == 0) {
-                    assert(w < word_count);
-                    bits = bitmap[w];
-                    w += 1;
-                }
-                const u = u_slots[((w - 1) << 6) + @ctz(bits)];
-                bits &= bits - 1;
-                seedWindow3(U, &p3, &p2, &p1, seen, u);
+            while (bits == 0) {
+                assert(w < word_count);
+                bits = bitmap[w];
+                w += 1;
             }
-            var out: usize = 0;
+            const first = u_slots[((w - 1) << 6) + @ctz(bits)];
+            bits &= bits - 1;
+            while (bits == 0) {
+                assert(w < word_count);
+                bits = bitmap[w];
+                w += 1;
+            }
+            const second = u_slots[((w - 1) << 6) + @ctz(bits)];
+            bits &= bits - 1;
+            u_data[0] = if (second < first) second else first;
+            var carry = if (second < first) first else second;
+            var out: usize = 1;
             var cur_base: usize = (w - 1) << 6;
             while (true) {
                 while (bits != 0) : (bits &= bits - 1) {
                     const u = u_slots[cur_base + @ctz(bits)];
-                    const lo1 = if (p1 < u) p1 else u;
-                    const hi1 = if (p1 < u) u else p1;
-                    const lo2 = if (p2 < lo1) p2 else lo1;
-                    const hi2 = if (p2 < lo1) lo1 else p2;
-                    if (!(lo2 < p3)) {
-                        @branchHint(.likely);
-                        u_data[out] = p3;
-                        out += 1;
-                        p3 = lo2;
-                        p2 = hi2;
-                        p1 = hi1;
-                    } else {
+                    const below = u < carry;
+                    const emit = if (below) u else carry;
+                    carry = if (below) carry else u;
+                    if (emit < u_data[out - 1]) {
                         @branchHint(.unlikely);
-                        insertDeep(U, u_data, out, lo2);
-                        out += 1;
-                        p2 = hi2;
-                        p1 = hi1;
+                        insertDeep(U, u_data, out, emit);
+                    } else {
+                        u_data[out] = emit;
                     }
+                    out += 1;
                 }
                 if (w >= word_count) break;
                 bits = bitmap[w];
                 cur_base = w << 6;
                 w += 1;
             }
-            u_data[out] = p3;
-            u_data[out + 1] = p2;
-            u_data[out + 2] = p1;
-            assert(out + 3 == placed);
+            u_data[out] = carry;
+            assert(out + 1 == placed);
             for (0..placed) |idx| data[idx] = Ops.fromSortable(u_data[idx]);
-        }
-
-        inline fn seedWindow3(comptime S: type, p3: *S, p2: *S, p1: *S, seen: u32, x: S) void {
-            assert(seen < 3);
-            if (seen == 0) {
-                p1.* = x;
-            } else if (seen == 1) {
-                p2.* = if (p1.* < x) p1.* else x;
-                p1.* = if (p1.* < x) x else p1.*;
-            } else {
-                const l1 = if (p1.* < x) p1.* else x;
-                const h1 = if (p1.* < x) x else p1.*;
-                p3.* = if (p2.* < l1) p2.* else l1;
-                p2.* = if (p2.* < l1) l1 else p2.*;
-                p1.* = h1;
-            }
         }
 
         fn insertDeep(comptime S: type, data: [*]S, out: usize, value: S) void {

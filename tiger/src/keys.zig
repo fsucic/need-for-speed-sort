@@ -254,6 +254,69 @@ pub fn Intervals(comptime T: type) type {
             return @intCast(d >> self.shift_bits);
         }
 
+        /// Division-free exact Bresenham stepper for `mulhBoundary(i, recip) = ceil(i * 2^W / recip)`.
+        /// Replaces 2 * B 128-bit divisions per scatter wave with 1 division + 2 adds/cmov per bucket.
+        pub const MulhStepper = struct {
+            step_q: Ops.Unsigned,
+            step_r: Ops.Unsigned,
+            recip: Ops.Unsigned,
+            q: Ops.Unsigned,
+            rem: Ops.Unsigned,
+
+            pub fn init(recip: Ops.Unsigned) MulhStepper {
+                assert(recip > 0);
+                if (comptime @sizeOf(T) == 8) {
+                    const num: u128 = @as(u128, 1) << 64;
+                    return .{
+                        .step_q = @intCast(num / @as(u128, recip)),
+                        .step_r = @intCast(num % @as(u128, recip)),
+                        .recip = recip,
+                        .q = 0,
+                        .rem = 0,
+                    };
+                }
+                const num: u64 = @as(u64, 1) << 32;
+                return .{
+                    .step_q = @intCast(num / @as(u64, recip)),
+                    .step_r = @intCast(num % @as(u64, recip)),
+                    .recip = recip,
+                    .q = 0,
+                    .rem = 0,
+                };
+            }
+
+            pub inline fn nextCeil(self: *MulhStepper) Ops.Unsigned {
+                assert(self.rem < self.recip);
+                var nq = self.q +| self.step_q;
+                const nr = @as(u128, self.rem) + @as(u128, self.step_r);
+                if (nr >= self.recip) {
+                    nq +|= 1;
+                    self.rem = @intCast(nr - self.recip);
+                } else {
+                    self.rem = @intCast(nr);
+                }
+                self.q = nq;
+                return nq +| @as(Ops.Unsigned, @intFromBool(self.rem != 0));
+            }
+        };
+
+        pub const RangeBounds = struct { lo: T, hi: T };
+
+        /// Sequential exact inclusive bounds stepper: avoids 128-bit divisions across 1024 buckets.
+        pub inline fn childBoundsFast(self: Self, b: u32, start_off_in: Ops.Unsigned, next_off_in: Ops.Unsigned) RangeBounds {
+            assert(b < self.bins_count and !Ops.is_float and self.use_mulh);
+            const max_span = Ops.distance(self.high, self.low);
+            const start_off = @min(max_span, start_off_in);
+            const end_off = if (b + 1 == self.bins_count)
+                max_span
+            else
+                @max(start_off, @min(max_span, next_off_in -| 1));
+            const c_lo = Ops.addOffset(self.low, start_off);
+            const c_hi = Ops.addOffset(self.low, end_off);
+            assert(c_lo <= c_hi);
+            return .{ .lo = c_lo, .hi = c_hi };
+        }
+
         fn mulhBoundary(i: u32, recip: Ops.Unsigned) Ops.Unsigned {
             assert(recip > 0);
             if (i == 0) return 0;
@@ -270,7 +333,7 @@ pub fn Intervals(comptime T: type) type {
         /// Computes exact inclusive [child_low, child_high] bounds for bucket `b`.
         /// For linear floats, widens inner endpoints by 1 ULP to guarantee strict enclosure
         /// despite independent forward/inverse IEEE-754 rounding.
-        pub inline fn childBounds(self: Self, b: u32) struct { lo: T, hi: T } {
+        pub inline fn childBounds(self: Self, b: u32) RangeBounds {
             assert(b < self.bins_count);
             if (comptime Ops.is_float) {
                 if (self.use_linear_float) {
