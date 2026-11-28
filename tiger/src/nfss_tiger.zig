@@ -615,7 +615,8 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                     }
                 }
             }
-            const target_child: usize = @min(P.leaf_keys_max / 2, @as(usize, 16_384));
+            const l1_target: usize = @max(@as(usize, 256), geom.l1d_bytes / (2 * P.key_bytes));
+            const target_child: usize = @min(P.leaf_keys_max / 2, l1_target);
             const needed: usize = (n + target_child - 1) / target_child;
             const clamped: u32 = @intCast(@min(@max(needed, 8), P.core_buckets_max));
             const result = std.math.ceilPowerOfTwoAssert(u32, clamped);
