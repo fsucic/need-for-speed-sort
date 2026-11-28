@@ -552,27 +552,41 @@ pub fn RunOps(comptime T: type) type {
         ) bool {
             assert(data.len >= 128);
             assert(scratch.len >= 1024);
-            const est_disp = probeOrderedDisplaced(data) orelse return false;
-            if (est_disp * 2 <= scratch.len or data.len <= scratch.len * 2) {
+            if (probeOrderedDisplaced(data) == null) return false;
+            const breaks = refineOrderedBreaks(data);
+            const target_chunk: usize = (@as(usize, scratch.len) * 192) / (1 + breaks);
+            if (data.len <= target_chunk) {
                 return cookKimExtractAndMerge(data, scratch, ctx, sort_general_fn);
             }
-            splitOrderedIterative(data, scratch, est_disp, ctx, sort_general_fn);
+            splitOrderedIterative(data, scratch, target_chunk, ctx, sort_general_fn);
             assert(!(data[data.len - 1] < data[0]));
             return true;
+        }
+
+        fn refineOrderedBreaks(data: []const T) usize {
+            assert(data.len >= 128);
+            const probes: usize = @min(@as(usize, 256), data.len - 1);
+            const step = (data.len - 1) / probes;
+            assert(step >= 1);
+            var breaks: usize = 0;
+            for (0..probes) |i| {
+                breaks += @intFromBool(data[i * step + 1] < data[i * step]);
+            }
+            return (breaks * 256) / probes;
         }
 
         fn splitOrderedIterative(
             data: []T,
             scratch: []T,
-            initial_est_disp: usize,
+            target_chunk: usize,
             ctx: anytype,
             comptime sort_general_fn: anytype,
         ) void {
             assert(data.len >= 128 and scratch.len >= 1024);
-            const Range = struct { lo: usize, hi: usize, est_disp: usize };
+            const Range = struct { lo: usize, hi: usize };
             var stack: [64]Range = undefined;
             var sp: usize = 1;
-            stack[0] = .{ .lo = 0, .hi = data.len, .est_disp = initial_est_disp };
+            stack[0] = .{ .lo = 0, .hi = data.len };
             while (sp > 0) {
                 sp -= 1;
                 const cur = stack[sp];
@@ -581,7 +595,7 @@ pub fn RunOps(comptime T: type) type {
                     Small.sortSmall(slice);
                     continue;
                 }
-                if (cur.est_disp * 2 <= scratch.len or slice.len <= scratch.len) {
+                if (slice.len <= target_chunk or slice.len <= scratch.len) {
                     if (!cookKimExtractAndMerge(slice, scratch, ctx, sort_general_fn)) {
                         sort_general_fn(ctx, slice);
                     }
@@ -598,8 +612,8 @@ pub fn RunOps(comptime T: type) type {
                     sort_general_fn(ctx, slice);
                     continue;
                 }
-                const left_r = Range{ .lo = cur.lo, .hi = cur.lo + mid, .est_disp = @max(@as(usize, 1), (cur.est_disp * left_len) / slice.len) };
-                const right_r = Range{ .lo = cur.lo + mid, .hi = cur.hi, .est_disp = @max(@as(usize, 1), (cur.est_disp * right_len) / slice.len) };
+                const left_r = Range{ .lo = cur.lo, .hi = cur.lo + mid };
+                const right_r = Range{ .lo = cur.lo + mid, .hi = cur.hi };
                 // Push larger half first so explicit stack depth stays strictly <= log2(N) < 64.
                 if (left_len >= right_len) {
                     stack[sp] = left_r;
@@ -645,10 +659,14 @@ pub fn RunOps(comptime T: type) type {
             var consec_drops: u32 = 0;
             var r: usize = 1;
             const Vec8 = @Vector(8, T);
+            const Mask8 = @Vector(8, bool);
+            const inner_mask: Mask8 = .{ false, true, true, true, true, true, true, true };
+            const all_false: Mask8 = @splat(false);
             while (r + 8 <= data.len) {
                 const cur_v: Vec8 = data[r..][0..8].*;
-                const prev_v: Vec8 = .{ data[kept_len - 1], cur_v[0], cur_v[1], cur_v[2], cur_v[3], cur_v[4], cur_v[5], cur_v[6] };
-                if (!@reduce(.Or, cur_v < prev_v)) {
+                const prev_v: Vec8 = data[r - 1 ..][0..8].*;
+                const inner_bad = @select(bool, inner_mask, cur_v < prev_v, all_false);
+                if (!(cur_v[0] < data[kept_len - 1]) and !@reduce(.Or, inner_bad)) {
                     if (kept_len != r) data[kept_len..][0..8].* = cur_v;
                     kept_len += 8;
                     r += 8;
@@ -745,7 +763,7 @@ pub fn RunOps(comptime T: type) type {
 
         fn probeOrderedDisplaced(data: []const T) ?usize {
             assert(data.len >= 128);
-            const probes: usize = 64;
+            const probes: usize = if (data.len < 65_536) 32 else 64;
             const stride = (data.len - 1) / probes;
             assert(stride >= 1);
             var rng: u32 = 0x7A3D_9E11;
@@ -753,7 +771,7 @@ pub fn RunOps(comptime T: type) type {
             var macro_descents: u32 = 0;
             var prev_val = data[0];
             for (0..probes) |k| {
-                const idx = k * stride + keys.jitteredOffset(&rng, stride);
+                const idx = if (data.len < 65_536) k * stride else k * stride + keys.jitteredOffset(&rng, stride);
                 const cur_val = data[idx];
                 local_descents += @intFromBool(data[idx + 1] < cur_val);
                 if (k > 0) macro_descents += @intFromBool(cur_val < prev_val);

@@ -44,7 +44,7 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
             var rng: u32 = 42;
             var repeats: u32 = 0;
             for (0..samples) |i| {
-                const idx = i * stride + keys.jitteredOffset(&rng, stride);
+                const idx = if (comptime samples <= 64) i * stride else i * stride + keys.jitteredOffset(&rng, stride);
                 const u = Ops.toSortable(data[idx]);
                 const slot: usize = @intCast(hash64(u) >> shift);
                 repeats += @intFromBool(s_occ[slot] != 0 and s_keys[slot] == u);

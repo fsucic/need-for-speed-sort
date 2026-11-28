@@ -16,14 +16,14 @@ cd "$VERIFY_DIR"
 
 echo ""
 echo "=== 2. Exhaustive TLA+ Model Checking (Valid Specs: Safety + Liveness) ==="
-for spec in BlockScatter TlsWorkspaceCanary WorkStack CookKimExtract; do
+for spec in BlockScatter TlsWorkspaceCanary WorkStack CookKimExtract CdfMonotonicity SplitOrdered; do
   echo "--- Checking ${spec}.tla (${spec}.cfg) ---"
   npx -y everystate -workers auto -json "${spec}.tla" | tail -n 1
 done
 
 echo ""
 echo "=== 3. Negative Mutation Verification (Broken Configs MUST Fail with Exit 12) ==="
-for spec in BlockScatter TlsWorkspaceCanary WorkStack CookKimExtract; do
+for spec in BlockScatter TlsWorkspaceCanary WorkStack CookKimExtract CdfMonotonicity SplitOrdered; do
   echo "--- Checking ${spec}.tla (${spec}Broken.cfg) ---"
   set +e
   out="$(npx -y everystate -workers auto -json -config "${spec}Broken.cfg" "${spec}.tla" | tail -n 1)"

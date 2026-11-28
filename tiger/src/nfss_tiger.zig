@@ -564,39 +564,41 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             return core_n >= 128 and @as(u32, max_b) * 6 >= core_n;
         }
 
-        /// Four-lane ILP min/max scan across `data`.
+        /// Portable SIMD min/max scan across `data` (auto-targets AVX-512 vpminuq/vpmaxuq & NEON).
         pub fn scanExtrema(data: []const T) Bounds {
             assert(data.len > 0);
-            var lo0 = data[0];
-            var lo1 = data[0];
-            var lo2 = data[0];
-            var lo3 = data[0];
-            var hi0 = data[0];
-            var hi1 = data[0];
-            var hi2 = data[0];
-            var hi3 = data[0];
+            const VecLen: comptime_int = blk: {
+                if (std.simd.suggestVectorLength(T)) |s| break :blk @min(@max(s, 4), 16);
+                break :blk 4;
+            };
+            const Vec = @Vector(VecLen, T);
             var i: usize = 0;
-            while (i + 4 <= data.len) : (i += 4) {
-                const a = data[i];
-                const b = data[i + 1];
-                const c = data[i + 2];
-                const d = data[i + 3];
-                if (a < lo0) lo0 = a;
-                if (hi0 < a) hi0 = a;
-                if (b < lo1) lo1 = b;
-                if (hi1 < b) hi1 = b;
-                if (c < lo2) lo2 = c;
-                if (hi2 < c) hi2 = c;
-                if (d < lo3) lo3 = d;
-                if (hi3 < d) hi3 = d;
+            var lo: T = data[0];
+            var hi: T = data[0];
+            if (data.len >= VecLen * 2) {
+                var vlo0: Vec = data[0..VecLen].*;
+                var vhi0: Vec = vlo0;
+                var vlo1: Vec = data[VecLen .. 2 * VecLen].*;
+                var vhi1: Vec = vlo1;
+                i = 2 * VecLen;
+                while (i + 2 * VecLen <= data.len) : (i += 2 * VecLen) {
+                    const a: Vec = data[i..][0..VecLen].*;
+                    const b: Vec = data[i + VecLen ..][0..VecLen].*;
+                    vlo0 = @min(vlo0, a);
+                    vhi0 = @max(vhi0, a);
+                    vlo1 = @min(vlo1, b);
+                    vhi1 = @max(vhi1, b);
+                }
+                vlo0 = @min(vlo0, vlo1);
+                vhi0 = @max(vhi0, vhi1);
+                lo = @reduce(.Min, vlo0);
+                hi = @reduce(.Max, vhi0);
             }
             while (i < data.len) : (i += 1) {
                 const x = data[i];
-                if (x < lo0) lo0 = x;
-                if (hi0 < x) hi0 = x;
+                if (x < lo) lo = x;
+                if (hi < x) hi = x;
             }
-            const lo = @min(@min(lo0, lo1), @min(lo2, lo3));
-            const hi = @max(@max(hi0, hi1), @max(hi2, hi3));
             assert(!(hi < lo));
             return .{ .lo = lo, .hi = hi };
         }

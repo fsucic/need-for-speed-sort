@@ -584,25 +584,32 @@ pub fn LeafFinishers(
         ) ?usize {
             assert(n >= 4);
             var spilled: usize = 0;
-            const q: usize = n / 4;
-            for (0..q) |i| {
-                const x0 = data[i];
-                const x1 = data[i + q];
-                const x2 = data[i + 2 * q];
-                const x3 = data[i + 3 * q];
-                const b0: usize = iv.classify(x0);
-                const b1: usize = iv.classify(x1);
-                const b2: usize = iv.classify(x2);
-                const b3: usize = iv.classify(x3);
-                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x0), b0, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
-                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x1), b1, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
-                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x2), b2, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
-                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x3), b3, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
-            }
-            var i: usize = q * 4;
-            while (i < n) : (i += 1) {
-                const x = data[i];
-                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x), iv.classify(x), u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+            if (comptime builtin.cpu.arch == .x86_64) {
+                for (0..n) |i| {
+                    const x = data[i];
+                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x), iv.classify(x), u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                }
+            } else {
+                const q: usize = n / 4;
+                for (0..q) |i| {
+                    const x0 = data[i];
+                    const x1 = data[i + q];
+                    const x2 = data[i + 2 * q];
+                    const x3 = data[i + 3 * q];
+                    const b0: usize = iv.classify(x0);
+                    const b1: usize = iv.classify(x1);
+                    const b2: usize = iv.classify(x2);
+                    const b3: usize = iv.classify(x3);
+                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x0), b0, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x1), b1, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x2), b2, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x3), b3, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                }
+                var i: usize = q * 4;
+                while (i < n) : (i += 1) {
+                    const x = data[i];
+                    if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x), iv.classify(x), u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                }
             }
             assert(spilled <= max_spill);
             return spilled;

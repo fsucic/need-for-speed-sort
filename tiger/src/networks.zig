@@ -111,6 +111,44 @@ pub fn SmallSort(comptime T: type) type {
             inline for ([_]usize{ 0, 2, 4, 6, 8, 10, 12, 14 }) |k| cmpSwap(&p[k], &p[k + 1]);
         }
 
+        // Formal compile-time proof via Knuth's 0-1 Principle (every binary input sorted =>
+        // every totally ordered input sorted): exhaustively checks all 2^N inputs for N=2..8
+        // plus bitonic-merge 0-1 boundary pairs for N=16 on u64 at zero runtime cost!
+        comptime {
+            if (T == u64) {
+                @setEvalBranchQuota(200_000);
+                for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |n| {
+                    var mask: usize = 0;
+                    const limit: usize = @as(usize, 1) << n;
+                    while (mask < limit) : (mask += 1) {
+                        var arr: [n]u64 = undefined;
+                        for (0..n) |i| arr[i] = (mask >> @intCast(i)) & 1;
+                        switch (n) {
+                            2 => sort2(&arr),
+                            3 => sort3(&arr),
+                            4 => sort4(&arr),
+                            5 => sort5(&arr),
+                            6 => sort6(&arr),
+                            7 => sort7(&arr),
+                            8 => sort8(&arr),
+                            else => @compileError("unexpected network size"),
+                        }
+                        for (1..n) |i| assert(arr[i - 1] <= arr[i]);
+                    }
+                }
+                // Prove sort16 bitonic merger across all (9 * 9 = 81) sorted-half 0-1 combinations!
+                for (0..9) |z0| {
+                    for (0..9) |z1| {
+                        var arr: [16]u64 = undefined;
+                        for (0..8) |i| arr[i] = if (i < z0) 0 else 1;
+                        for (0..8) |i| arr[8 + i] = if (i < z1) 0 else 1;
+                        sort16(&arr);
+                        for (1..16) |i| assert(arr[i - 1] <= arr[i]);
+                    }
+                }
+            }
+        }
+
         pub fn insertionSort(data: []T) void {
             if (data.len < 2) return;
             var i: usize = 1;
