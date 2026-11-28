@@ -552,10 +552,17 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 const ex = scanExtrema(child_slice);
                 if (ex.lo == ex.hi and ((comptime !Ops.is_float) or Leaves.isHomogeneous(child_slice))) continue;
                 if (c_len <= P.leaf_keys_max) {
-                    // For fractally-skewed integer leaves >= 1024 keys, bypass doomed sparse placement
-                    // so `finishLeaf` jumps directly to 2-pass or fused multi-pass 11-bit L1D LSD!
-                    const allow_pl = (comptime Ops.is_float) or c_len < 1024;
-                    Leaves.finishLeaf(child_slice, ex.lo, ex.hi, leaf_sc, allow_pl);
+                    const is_outlier = parent.sampled and (b == 0 or b + 1 == total_buckets);
+                    if ((comptime Ops.is_float) or c_len < 1024) {
+                        Leaves.finishLeaf(child_slice, ex.lo, ex.hi, leaf_sc, true);
+                    } else if (is_outlier and tryPeelAndFinishLeaf(child_slice, ex.lo, ex.hi, ws)) {
+                        continue;
+                    } else {
+                        // Locally smooth quantile leaves (e.g. lognormal) finish in 1-pass placement;
+                        // fractally-skewed leaves (e.g. OSM) bypass doomed placement straight to LSD!
+                        const allow_pl = !probeSliceSkew(child_slice, ex.lo, ex.hi);
+                        Leaves.finishLeaf(child_slice, ex.lo, ex.hi, leaf_sc, allow_pl);
+                    }
                 } else {
                     const still_skew = probeSliceSkew(child_slice, ex.lo, ex.hi);
                     enqueueLargeChild(child_slice, c_start, parent, ex.lo, ex.hi, stall_limit, still_skew, ws, sp);
@@ -617,7 +624,9 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                             if (c_len <= P.leaf_keys_max) {
                                 Leaves.finishLeaf(child_slice, bounds.lo, bounds.hi, leaf_sc, true);
                             } else {
-                                enqueueLargeChild(child_slice, c_start, parent, bounds.lo, bounds.hi, stall_limit, false, ws, sp);
+                                const heavy = c_len * res.total_buckets > parent.len * 4;
+                                const child_skew = heavy and probeSliceSkew(child_slice, bounds.lo, bounds.hi);
+                                enqueueLargeChild(child_slice, c_start, parent, bounds.lo, bounds.hi, stall_limit, child_skew, ws, sp);
                             }
                         }
                     }
