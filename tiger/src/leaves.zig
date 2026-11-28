@@ -253,51 +253,102 @@ pub fn LeafFinishers(
             assert(i == n);
         }
 
-        /// Skew-immune fused multi-pass L1D-histogram LSD radix finisher (`<= 6` passes of `<= 11` bits,
-        /// `<= 24 KiB` histograms inside `ls.digit_lo`, O(1) SP-LSD zero-entropy skip).
-        /// Finishes fractally-skewed 50..64-bit integer leaves (OSM, lognormal) in deterministic L2 time!
+        /// Portable SIMD active-bit mask scan (`OR ^ AND` over `d = x - low`, `arXiv:2509.19021`):
+        /// combines borrow-free prefix subtraction (`hi - lo`) with exact dead-bit-plane detection!
+        fn scanActiveMask(data: []const T, low: T) Ops.Unsigned {
+            comptime assert(!Ops.is_float);
+            assert(data.len >= 2);
+            const U = Ops.Unsigned;
+            const VecLen: comptime_int = if (@sizeOf(U) == 8) 4 else 8;
+            const Vec = @Vector(VecLen, U);
+            const low_u: U = @bitCast(low);
+            const low_v: Vec = @splat(low_u);
+            var v_or: Vec = @splat(0);
+            var v_and: Vec = @splat(std.math.maxInt(U));
+            var i: usize = 0;
+            while (i + VecLen <= data.len) : (i += VecLen) {
+                const raw: [VecLen]T = data[i..][0..VecLen].*;
+                const d: Vec = @as(Vec, @bitCast(raw)) -% low_v;
+                v_or |= d;
+                v_and &= d;
+            }
+            var or_all: U = @reduce(.Or, v_or);
+            var and_all: U = @reduce(.And, v_and);
+            while (i < data.len) : (i += 1) {
+                const d: U = @as(U, @bitCast(data[i])) -% low_u;
+                or_all |= d;
+                and_all &= d;
+            }
+            const active = or_all ^ and_all;
+            assert((active & ~or_all) == 0);
+            return active;
+        }
+
+        const LsdPlan = struct {
+            passes: usize,
+            shifts: [6]Ops.ShiftInt,
+            masks: [6]Ops.Unsigned,
+            bins: [6]usize,
+        };
+
+        /// Packs only non-zero bit bands of `active` into `<= 6` L1D-resident passes (`<= 11` bits each),
+        /// skipping trailing zeros and interior zero-entropy gaps BEFORE histogram clearing/counting!
+        fn buildActiveLsdPlan(active: Ops.Unsigned) LsdPlan {
+            assert(active != 0);
+            var plan = LsdPlan{
+                .passes = 0,
+                .shifts = @splat(0),
+                .masks = @splat(0),
+                .bins = @splat(0),
+            };
+            var rem = active;
+            while (rem != 0) {
+                const tz: u32 = @ctz(rem);
+                const top: u32 = Ops.bit_width - @as(u32, @clz(rem));
+                const rem_span: u32 = top - tz;
+                const rem_passes: u32 = (rem_span + 10) / 11;
+                const w_raw: u32 = @min(@as(u32, 11), (rem_span + rem_passes - 1) / rem_passes);
+                const full_mask: Ops.Unsigned = (@as(Ops.Unsigned, 1) << @intCast(w_raw)) - 1;
+                const band_bits: Ops.Unsigned = (rem >> @intCast(tz)) & full_mask;
+                assert(band_bits != 0);
+                const eff_w: u32 = Ops.bit_width - @as(u32, @clz(band_bits));
+                const eff_bins: usize = @as(usize, 1) << @intCast(eff_w);
+                plan.shifts[plan.passes] = @intCast(tz);
+                plan.bins[plan.passes] = eff_bins;
+                plan.masks[plan.passes] = @as(Ops.Unsigned, @intCast(eff_bins - 1));
+                plan.passes += 1;
+                rem &= ~(full_mask << @intCast(tz));
+            }
+            assert(plan.passes >= 1 and plan.passes <= 6);
+            return plan;
+        }
+
+        /// Skew-immune fused multi-pass L1D-histogram SP-LSD radix finisher (`arXiv:2509.19021`):
+        /// scans `OR ^ AND` active bits first so dead gaps and trailing zeros never pay histogram passes!
         pub fn runMultiPassLsdLeaf(data: []T, low: T, high: T, ls: LeafScratch) void {
             comptime assert(!Ops.is_float);
             assert(data.len >= 64 and data.len <= ls.leaf_items.len and data.len < std.math.maxInt(u16));
-            const span = Ops.distance(high, low);
-            if (span == 0) return;
-            const width_bits: u32 = Ops.bit_width - @as(u32, @clz(span));
-            const passes: usize = (width_bits + 10) / 11;
-            assert(passes >= 1 and passes <= 6);
-            var shifts: [6]Ops.ShiftInt = @splat(0);
-            var masks: [6]Ops.Unsigned = @splat(0);
-            var bins: [6]usize = @splat(0);
-            var bit_pos: u32 = 0;
-            for (0..passes) |p| {
-                const rem_bits = width_bits - bit_pos;
-                const rem_p: u32 = @intCast(passes - p);
-                const w: u32 = (rem_bits + rem_p - 1) / rem_p;
-                assert(w >= 1 and w <= 11);
-                shifts[p] = @intCast(bit_pos);
-                bins[p] = @as(usize, 1) << @intCast(w);
-                masks[p] = @as(Ops.Unsigned, @intCast(bins[p] - 1));
-                bit_pos += w;
-            }
-            const hists = ls.digit_lo[0 .. passes * 2048];
+            if (low == high) return;
+            const active = scanActiveMask(data, low);
+            if (active == 0) return;
+            const plan = buildActiveLsdPlan(active);
+            const hists = ls.digit_lo[0 .. plan.passes * 2048];
             @memset(hists, 0);
-            switch (passes) {
-                1 => countMultiLsdNoAlias(1, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
-                2 => countMultiLsdNoAlias(2, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
-                3 => countMultiLsdNoAlias(3, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
-                4 => countMultiLsdNoAlias(4, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
-                5 => countMultiLsdNoAlias(5, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
-                else => countMultiLsdNoAlias(6, data.ptr, data.len, low, &shifts, &masks, hists.ptr),
+            switch (plan.passes) {
+                1 => countMultiLsdNoAlias(1, data.ptr, data.len, low, &plan.shifts, &plan.masks, hists.ptr),
+                2 => countMultiLsdNoAlias(2, data.ptr, data.len, low, &plan.shifts, &plan.masks, hists.ptr),
+                3 => countMultiLsdNoAlias(3, data.ptr, data.len, low, &plan.shifts, &plan.masks, hists.ptr),
+                4 => countMultiLsdNoAlias(4, data.ptr, data.len, low, &plan.shifts, &plan.masks, hists.ptr),
+                5 => countMultiLsdNoAlias(5, data.ptr, data.len, low, &plan.shifts, &plan.masks, hists.ptr),
+                else => countMultiLsdNoAlias(6, data.ptr, data.len, low, &plan.shifts, &plan.masks, hists.ptr),
             }
-            const d0 = Ops.distance(data[0], low);
             var src_ptr: [*]T = data.ptr;
             var dst_ptr: [*]T = ls.leaf_items.ptr;
             var active_passes: usize = 0;
-            for (0..passes) |p| {
-                const h = hists[p * 2048 .. p * 2048 + bins[p]];
-                const b0: usize = @intCast((d0 >> shifts[p]) & masks[p]);
-                if (h[b0] == data.len) continue;
+            for (0..plan.passes) |p| {
+                const h = hists[p * 2048 .. p * 2048 + plan.bins[p]];
                 exclusiveScanU16(h);
-                scatterLsdPassNoAlias(src_ptr, dst_ptr, data.len, low, shifts[p], masks[p], h.ptr);
+                scatterLsdPassNoAlias(src_ptr, dst_ptr, data.len, low, plan.shifts[p], plan.masks[p], h.ptr);
                 const tmp = src_ptr;
                 src_ptr = dst_ptr;
                 dst_ptr = tmp;
@@ -791,24 +842,23 @@ pub fn LeafFinishers(
                 if ((f.lo == f.hi and ((comptime !Ops.is_float) or isHomogeneous(sl))) or isHomogeneous(sl)) continue;
                 const use_place = allow_placement or f.passes > 0;
                 if (tryFastLeafFinishers(sl, f.lo, f.hi, ls, use_place)) continue;
-                if ((comptime !Ops.is_float) and sl.len >= 512 and (!allow_placement or f.passes > 0)) {
-                    const ex_lsd = if (f.passes == 0 and allow_placement) scanMinMax(sl) else Bounds{ .lo = f.lo, .hi = f.hi };
-                    if (ex_lsd.lo < ex_lsd.hi) runMultiPassLsdLeaf(sl, ex_lsd.lo, ex_lsd.hi, ls);
-                    continue;
-                }
-                if (f.stagnant >= 2 or f.passes >= 12) {
-                    Small.iterativeIntroSort(sl);
-                    continue;
-                }
                 var cur_lo = f.lo;
                 var cur_hi = f.hi;
-                if (sl.len >= 256) {
+                if (sl.len >= 256 and allow_placement) {
                     const ex = scanMinMax(sl);
                     if (ex.lo == ex.hi) continue;
                     const shrank = rangeShrank4x(f.lo, f.hi, ex.lo, ex.hi);
                     cur_lo = ex.lo;
                     cur_hi = ex.hi;
-                    if (shrank and tryFastLeafFinishers(sl, cur_lo, cur_hi, ls, use_place)) continue;
+                    if (shrank and tryFastLeafFinishers(sl, cur_lo, cur_hi, ls, true)) continue;
+                }
+                if ((comptime !Ops.is_float) and sl.len >= 512 and (!allow_placement or f.passes > 0)) {
+                    if (cur_lo < cur_hi) runMultiPassLsdLeaf(sl, cur_lo, cur_hi, ls);
+                    continue;
+                }
+                if (f.stagnant >= 2 or f.passes >= 12) {
+                    Small.iterativeIntroSort(sl);
+                    continue;
                 }
                 splitAndFinishLeaf(f_start, sl, cur_lo, cur_hi, f.stagnant, f.passes, ls, stack, &sp);
             }
