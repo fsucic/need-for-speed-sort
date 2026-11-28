@@ -48,37 +48,37 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
 
         pub const LeafScratchMem = extern struct {
             items: [P.leaf_items_cap]T,
-            digit_lo: [P.digit_bins_max]u32,
-            digit_hi: [P.digit_bins_max]u32,
-            offsets_primary: [P.count_bins_max + 1]u32,
+            digit_lo: [P.digit_bins_max]u16,
+            digit_hi: [P.digit_bins_max]u16,
+            offsets_primary: [P.count_bins_max + 1]u16,
             leaf_stack: [P.leaf_stack_capacity]Leaves.LeafFrame,
         };
 
         pub const DupScratchMem = extern struct {
             keys_table: [P.dup_large_slots]Ops.Unsigned,
-            counts_table: [P.dup_large_slots]u64,
-            sorted_keys: [P.dup_large_max_distinct]Ops.Unsigned,
+            counts_table: [P.dup_large_slots]u32,
+            occupied_slots: [P.dup_large_max_distinct]u32,
         };
 
         pub const ScratchMem = extern union {
             full: [P.scratch_keys_count]T,
             leaf: LeafScratchMem,
             dup: DupScratchMem,
+            wide_counts: [65_536]u64,
         };
 
         comptime {
-            // Prove all disjoint scratch views fit inside `scratch_keys_count` for all 8 type/geom configs!
+            // Prove all disjoint scratch views fit inside `scratch_keys_count` for all type/geom configs!
             assert(@sizeOf(LeafScratchMem) <= @sizeOf([P.scratch_keys_count]T));
             assert(@sizeOf(DupScratchMem) <= @sizeOf([P.scratch_keys_count]T));
+            assert(@sizeOf([65_536]u64) <= @sizeOf([P.scratch_keys_count]T));
             assert(P.leaf_items_cap >= P.leaf_keys_max);
         }
 
-        /// Fixed-size workspace with canary guards flanking scratch memory in ReleaseSafe.
-        /// Total size is ~2.16 MiB on Apple Silicon (strictly smaller than Filip's 2.36 MiB!).
+        /// Fixed-size compact workspace (<= 896 KiB) with hot metadata placed FIRST so small
+        /// sorts touch minimal OS pages on Linux/macOS cold starts.
         pub const Workspace = struct {
             canary_head: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
-            scratch: ScratchMem align(P.cache_line_bytes) = undefined,
-            canary_mid: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
             placement_bitmap: [P.placement_bitmap_words]u64 align(P.cache_line_bytes) = undefined,
             bucket_counts: [P.total_buckets_max]usize align(P.cache_line_bytes) = undefined,
             bucket_starts: [P.total_buckets_max + 1]usize align(P.cache_line_bytes) = undefined,
@@ -88,6 +88,8 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             swap_bufs: [2][P.block_keys_count]T align(P.cache_line_bytes) = undefined,
             overflow_buf: [P.block_keys_count]T align(P.cache_line_bytes) = undefined,
             work_stack: [P.work_stack_capacity]WorkItem align(P.cache_line_bytes) = undefined,
+            canary_mid: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
+            scratch: ScratchMem align(P.cache_line_bytes) = undefined,
             canary_tail: [P.canary_words_count]u64 align(P.cache_line_bytes) = @splat(P.canary_magic_u64),
 
             pub fn initCanaries(self: *Workspace) void {
@@ -152,81 +154,54 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
 
         fn sortGeneral(data: []T, ws: *Workspace) void {
             assert(data.len > 64);
-            if (data.len >= 4096) {
-                const sample = analyzeSample(data);
-                if (sample.distinct_count <= 450 and
-                    Dups.tryLowCardinalitySort(P.dup_small_slots, P.dup_small_slots / 4, data, makeDupScratch(ws))) return;
-                if (data.len >= 500_000 and sample.distinct_count <= 505 and
-                    Dups.tryLowCardinalitySort(P.dup_large_slots, P.dup_large_max_distinct, data, makeDupScratch(ws))) return;
-                if (data.len <= P.leaf_keys_max) {
-                    if (sample.has_extreme_tail) {
-                        sortLeafWithTailPeel(data, sample.core_lo, sample.core_hi, ws);
-                        return;
-                    }
-                    const ex = scanExtrema(data);
-                    if (ex.lo != ex.hi) Leaves.finishLeaf(data, ex.lo, ex.hi, makeLeafScratch(ws), sample.distinct_count >= 508);
-                    return;
-                }
-                startLargeSort(data, sample, ws);
+            if (data.len >= 1024 and Dups.tryCountRepeated(data, makeDupScratch(ws))) return;
+            if (data.len <= P.leaf_keys_max) {
+                const ex = scanExtrema(data);
+                if (ex.lo != ex.hi) Leaves.finishLeaf(data, ex.lo, ex.hi, makeLeafScratch(ws), true);
+                assert(!(data[data.len - 1] < data[0]));
                 return;
             }
-            const ex = scanExtrema(data);
-            if (ex.lo != ex.hi) Leaves.finishLeaf(data, ex.lo, ex.hi, makeLeafScratch(ws), true);
+            const sample = analyzeSample(data);
+            startLargeSort(data, sample, ws);
             assert(!(data[data.len - 1] < data[0]));
         }
 
-        fn sortLeafWithTailPeel(data: []T, core_lo: T, core_hi: T, ws: *Workspace) void {
-            assert(data.len <= P.leaf_keys_max and core_lo < core_hi);
-            const lo_end = partitionLess(data, core_lo);
-            const mid_end = lo_end + partitionLessEqual(data[lo_end..], core_hi);
-            assert(lo_end <= mid_end and mid_end <= data.len);
-            const leaf_sc = makeLeafScratch(ws);
-            finishPart(data[0..lo_end], leaf_sc);
-            finishPart(data[lo_end..mid_end], leaf_sc);
-            finishPart(data[mid_end..], leaf_sc);
-            assert(!(data[data.len - 1] < data[0]));
-        }
-
-        fn finishPart(part: []T, leaf_sc: Leaves.LeafScratch) void {
-            assert(part.len <= leaf_sc.leaf_items.len);
-            if (part.len <= 64) {
-                Small.sortSmall(part);
-                return;
-            }
-            const ex = scanExtrema(part);
-            if (ex.lo != ex.hi) Leaves.finishLeaf(part, ex.lo, ex.hi, leaf_sc, true);
-            assert(!(part[part.len - 1] < part[0]));
-        }
-
-        fn partitionLess(data: []T, pivot: T) usize {
-            assert(data.len > 0);
-            var w: usize = 0;
-            for (0..data.len) |r| {
-                if (data[r] < pivot) {
-                    const tmp = data[w];
-                    data[w] = data[r];
-                    data[r] = tmp;
-                    w += 1;
+        /// Direct 4x-unrolled linear counting sort for dense non-leaf integer buckets (`span < 65,536`).
+        fn tryNonLeafDenseCount(slice: []T, lo: T, hi: T, ws: *Workspace) bool {
+            assert(slice.len > P.leaf_keys_max);
+            if (comptime Ops.is_float) return false;
+            const span = Ops.distance(hi, lo);
+            if (span >= 65_536 or span >= slice.len) return false;
+            const bins: usize = @intCast(span + 1);
+            const counts = ws.scratch.wide_counts[0..bins];
+            @memset(counts, 0);
+            countWide4xNoAlias(slice.ptr, slice.len, lo, counts.ptr);
+            var out: usize = 0;
+            for (0..bins) |b| {
+                const c: usize = @intCast(counts[b]);
+                if (c > 0) {
+                    const val = Ops.addOffset(lo, @intCast(b));
+                    @memset(slice[out .. out + c], val);
+                    out += c;
                 }
             }
-            assert(w <= data.len);
-            return w;
+            assert(out == slice.len and !(slice[slice.len - 1] < slice[0]));
+            return true;
         }
 
-        fn partitionLessEqual(data: []T, pivot: T) usize {
-            if (data.len == 0) return 0;
-            var w: usize = 0;
-            for (0..data.len) |r| {
-                if (!(pivot < data[r])) {
-                    const tmp = data[w];
-                    data[w] = data[r];
-                    data[r] = tmp;
-                    w += 1;
+        fn countWide4xNoAlias(noalias src: [*]const T, n: usize, lo: T, noalias counts: [*]u64) void {
+            assert(n >= 4);
+            const lo_u: Ops.Unsigned = @bitCast(lo);
+            var i: usize = 0;
+            while (i + 4 <= n) : (i += 4) {
+                inline for (0..4) |k| {
+                    counts[@intCast(@as(Ops.Unsigned, @bitCast(src[i + k])) -% lo_u)] += 1;
                 }
             }
-            assert(w <= data.len);
-            if (w > 0) assert(!(pivot < data[0]));
-            return w;
+            while (i < n) : (i += 1) {
+                counts[@intCast(@as(Ops.Unsigned, @bitCast(src[i])) -% lo_u)] += 1;
+            }
+            assert(i == n);
         }
 
         fn startLargeSort(data: []T, sample: SampleSummary, ws: *Workspace) void {
@@ -282,7 +257,8 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
         fn partitionAndDispatch(data: []T, item: WorkItem, ws: *Workspace, sp: *u32) void {
             const slice = data[item.start .. item.start + item.len];
             assert(slice.len > P.leaf_keys_max);
-            const fanout = chooseFanout(slice.len);
+            if (!item.sampled and tryNonLeafDenseCount(slice, item.lo, item.hi, ws)) return;
+            const fanout = chooseFanout(slice.len, item.lo, item.hi, item.sampled);
             const iv = Iv.init(item.lo, item.hi, fanout);
             const sc_ws = makeScatterScratch(ws);
             const res = if (item.sampled)
@@ -511,11 +487,21 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             return .{ .lo = lo, .hi = hi };
         }
 
-        inline fn chooseFanout(n: usize) u32 {
+        inline fn chooseFanout(n: usize, lo: T, hi: T, sampled: bool) u32 {
             assert(n > P.leaf_keys_max);
-            const target_child: usize = @min(P.leaf_keys_max / 2, @as(usize, 55_000));
+            if (comptime !Ops.is_float) {
+                if (!sampled) {
+                    const span = Ops.distance(hi, lo);
+                    if (span / 2 < n) {
+                        const dense_need: usize = @intCast(1 + span / 65_535);
+                        const clamped_d: u32 = @intCast(@min(@max(dense_need, 2), P.core_buckets_max));
+                        return std.math.ceilPowerOfTwoAssert(u32, clamped_d);
+                    }
+                }
+            }
+            const target_child: usize = @min(P.leaf_keys_max / 2, @as(usize, 16_384));
             const needed: usize = (n + target_child - 1) / target_child;
-            const clamped: u32 = @intCast(@min(@max(needed, 64), P.core_buckets_max));
+            const clamped: u32 = @intCast(@min(@max(needed, 8), P.core_buckets_max));
             const result = std.math.ceilPowerOfTwoAssert(u32, clamped);
             assert(result <= P.core_buckets_max);
             return result;
@@ -544,8 +530,10 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
 
         inline fn makeLeafScratch(ws: *Workspace) Leaves.LeafScratch {
             assert(ws.scratch.leaf.items.len >= P.leaf_keys_max);
+            const ovf_start: usize = P.placement_slots_max + P.placement_guard_slots;
             return .{
-                .items = &ws.scratch.full,
+                .items = ws.scratch.full[0..ovf_start],
+                .overflow = ws.scratch.full[ovf_start .. ovf_start + P.placement_overflow_max],
                 .leaf_items = &ws.scratch.leaf.items,
                 .bitmap = &ws.placement_bitmap,
                 .digit_lo = &ws.scratch.leaf.digit_lo,
@@ -560,14 +548,14 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             return .{
                 .keys_table = &ws.scratch.dup.keys_table,
                 .counts_table = &ws.scratch.dup.counts_table,
-                .sorted_keys = &ws.scratch.dup.sorted_keys,
+                .occupied_slots = &ws.scratch.dup.occupied_slots,
             };
         }
     };
 }
 
 // ---------------------------------------------------------------------------
-// Zero-allocation static C ABI exports (Apple Silicon & x86 proxy variants)
+// Zero-allocation static C ABI exports (strictly <= 896 KiB unified workspace!)
 // ---------------------------------------------------------------------------
 const DefaultGeom = if (@hasDecl(@import("root"), "tiger_use_x86_proxy") and @import("root").tiger_use_x86_proxy)
     CacheGeometry.x86_proxy
@@ -580,7 +568,9 @@ const SorterU32 = Sorter(u32, DefaultGeom);
 const SorterF64 = Sorter(f64, DefaultGeom);
 
 comptime {
-    // Prove all 64-bit workspace layouts share identical canary addresses!
+    // Prove all 64-bit workspace layouts share identical canary addresses & fit <= 896 KiB!
+    assert(@sizeOf(SorterU64.Workspace) <= 896 * 1024);
+    assert(@sizeOf(SorterU32.Workspace) <= 896 * 1024);
     assert(@sizeOf(SorterU64.Workspace) == @sizeOf(SorterI64.Workspace));
     assert(@sizeOf(SorterU64.Workspace) == @sizeOf(SorterF64.Workspace));
     assert(@offsetOf(SorterU64.Workspace, "canary_mid") == @offsetOf(SorterI64.Workspace, "canary_mid"));

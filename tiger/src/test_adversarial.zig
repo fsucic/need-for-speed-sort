@@ -158,7 +158,7 @@ fn testDuplicateCollisionAttack() void {
 
     // Also explicitly trigger probe-budget bailout with 1024 keys all colliding AFTER XOR-shift!
     // Un-xorshift `y = x ^ (x >> 33)` -> `x = y ^ (y >> 33)` (self-inverse!).
-    const Dups = DuplicateOps(u64, 32_768, 12_288);
+    const Dups = DuplicateOps(u64, 32_768, 16_384);
     for (0..1024) |j| {
         const y = @as(u64, j) *% inv;
         data[j] = y ^ (y >> 33);
@@ -168,7 +168,7 @@ fn testDuplicateCollisionAttack() void {
     const ds = Dups.DupScratch{
         .keys_table = &ws.scratch.dup.keys_table,
         .counts_table = &ws.scratch.dup.counts_table,
-        .sorted_keys = &ws.scratch.dup.sorted_keys,
+        .occupied_slots = &ws.scratch.dup.occupied_slots,
     };
     const did_sort = Dups.tryLowCardinalitySort(4096, 1024, data, ds);
     assert(!did_sort); // Probe budget MUST abort cleanly!

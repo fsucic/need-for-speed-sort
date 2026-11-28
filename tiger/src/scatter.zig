@@ -133,7 +133,7 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
             return flushed;
         }
 
-        fn flushBlockCold(src_ptr: [*]T, write_pos: *usize, staging_ptr: [*]T, b: u32, counts: [*]usize) void {
+        fn flushBlockCold(noalias src_ptr: [*]T, write_pos: *usize, noalias staging_ptr: [*]const T, b: u32, noalias counts: [*]usize) void {
             @branchHint(.cold);
             assert(b < total_buckets_max);
             const base: usize = @as(usize, b) * block_keys;
@@ -144,13 +144,13 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
         }
 
         inline fn pushColdFlush(
-            src_ptr: [*]T,
+            noalias src_ptr: [*]T,
             x: T,
             b: u32,
             write_pos: *usize,
-            staging_ptr: [*]T,
-            flens: [*]u32,
-            counts: [*]usize,
+            noalias staging_ptr: [*]T,
+            noalias flens: [*]u32,
+            noalias counts: [*]usize,
         ) void {
             var len = flens[b];
             if (len == block_keys_count) {
@@ -231,34 +231,33 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
         ) usize {
             assert(src.len > block_keys and iv.bins_count >= 2);
             const res = if (comptime builtin.cpu.arch == .x86_64)
-                classifyLocallyInt1x(sampled, use_mulh, src, iv, ws, obs_min, obs_max)
+                classifyInt1xNoAlias(sampled, use_mulh, src.ptr, src.len, ws.staging.ptr, ws.frag_lens, ws.bucket_counts, iv, obs_min, obs_max)
             else
-                classifyLocallyInt4x(sampled, use_mulh, src, iv, ws, obs_min, obs_max);
+                classifyInt4xNoAlias(sampled, use_mulh, src.ptr, src.len, ws.staging.ptr, ws.frag_lens, ws.bucket_counts, iv, obs_min, obs_max);
             assert(res <= src.len);
             return res;
         }
 
-        /// Lean 1x register-resident classify loop for 16-GPR x86-64 (0 stack spills).
-        fn classifyLocallyInt1x(
+        /// Lean 1x register-resident classify loop for 16-GPR x86-64 with explicit LLVM `noalias`.
+        fn classifyInt1xNoAlias(
             comptime sampled: bool,
             comptime use_mulh: bool,
-            src: []T,
+            noalias src_ptr: [*]T,
+            n: usize,
+            noalias staging_ptr: [*]T,
+            noalias flens: [*]u32,
+            noalias counts: [*]usize,
             iv: Iv,
-            ws: Scratch,
             obs_min: *T,
             obs_max: *T,
         ) usize {
-            assert(src.len > block_keys and iv.bins_count >= 2);
-            const src_ptr = src.ptr;
-            const staging_ptr = ws.staging.ptr;
-            const flens: [*]u32 = ws.frag_lens;
-            const counts: [*]usize = ws.bucket_counts;
+            assert(n > block_keys and iv.bins_count >= 2);
             const low_u = iv.sortable_low;
             const span: Ops.Unsigned = Ops.distance(iv.high, iv.low);
             var lmin = obs_min.*;
             var lmax = obs_max.*;
             var write_pos: usize = 0;
-            for (0..src.len) |i| {
+            for (0..n) |i| {
                 const x = src_ptr[i];
                 const d: Ops.Unsigned = @as(Ops.Unsigned, @bitCast(x)) -% low_u;
                 const b = if (comptime sampled) blk: {
@@ -272,25 +271,24 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
             }
             obs_min.* = lmin;
             obs_max.* = lmax;
-            assert(write_pos <= src.len and !(obs_max.* < obs_min.*));
+            assert(write_pos <= n and !(obs_max.* < obs_min.*));
             return write_pos;
         }
 
-        /// 4x-unrolled same-bucket-batched classify loop for 31-GPR ARM64.
-        fn classifyLocallyInt4x(
+        /// 4x-unrolled same-bucket-batched classify loop for 31-GPR ARM64 with explicit LLVM `noalias`.
+        fn classifyInt4xNoAlias(
             comptime sampled: bool,
             comptime use_mulh: bool,
-            src: []T,
+            noalias src_ptr: [*]T,
+            n: usize,
+            noalias staging_ptr: [*]T,
+            noalias flens: [*]u32,
+            noalias counts: [*]usize,
             iv: Iv,
-            ws: Scratch,
             obs_min: *T,
             obs_max: *T,
         ) usize {
-            assert(src.len > block_keys and iv.bins_count >= 2);
-            const src_ptr = src.ptr;
-            const staging_ptr = ws.staging.ptr;
-            const flens: [*]u32 = ws.frag_lens;
-            const counts: [*]usize = ws.bucket_counts;
+            assert(n > block_keys and iv.bins_count >= 2);
             const low_u = iv.sortable_low;
             const span: Ops.Unsigned = Ops.distance(iv.high, iv.low);
             var lmin = obs_min.*;
@@ -298,7 +296,7 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
             var write_pos: usize = 0;
             var i: usize = 0;
 
-            while (i + 4 <= src.len) : (i += 4) {
+            while (i + 4 <= n) : (i += 4) {
                 const x = [4]T{ src_ptr[i], src_ptr[i + 1], src_ptr[i + 2], src_ptr[i + 3] };
                 const b = classify4Int(sampled, use_mulh, x, low_u, span, iv, &lmin, &lmax);
                 if (((b[0] ^ b[1]) | (b[2] ^ b[3]) | (b[0] ^ b[2])) == 0) {
@@ -318,7 +316,7 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
                 pushColdFlush(src_ptr, x[2], b[2], &write_pos, staging_ptr, flens, counts);
                 pushColdFlush(src_ptr, x[3], b[3], &write_pos, staging_ptr, flens, counts);
             }
-            while (i < src.len) : (i += 1) {
+            while (i < n) : (i += 1) {
                 const x = src_ptr[i];
                 const d: Ops.Unsigned = @as(Ops.Unsigned, @bitCast(x)) -% low_u;
                 const b = if (comptime sampled)
@@ -329,7 +327,7 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
             }
             obs_min.* = lmin;
             obs_max.* = lmax;
-            assert(write_pos <= src.len and !(obs_max.* < obs_min.*));
+            assert(write_pos <= n and !(obs_max.* < obs_min.*));
             return write_pos;
         }
 
@@ -342,16 +340,29 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
             obs_max: *T,
         ) usize {
             assert(src.len > block_keys);
-            const src_ptr = src.ptr;
-            const staging_ptr = ws.staging.ptr;
-            const flens: [*]u32 = ws.frag_lens;
-            const counts: [*]usize = ws.bucket_counts;
+            const res = classifyFloatNoAlias(sampled, src.ptr, src.len, ws.staging.ptr, ws.frag_lens, ws.bucket_counts, iv, obs_min, obs_max);
+            assert(res <= src.len);
+            return res;
+        }
+
+        fn classifyFloatNoAlias(
+            comptime sampled: bool,
+            noalias src_ptr: [*]T,
+            n: usize,
+            noalias staging_ptr: [*]T,
+            noalias flens: [*]u32,
+            noalias counts: [*]usize,
+            iv: Iv,
+            obs_min: *T,
+            obs_max: *T,
+        ) usize {
+            assert(n > block_keys);
             var lmin = obs_min.*;
             var lmax = obs_max.*;
             var write_pos: usize = 0;
             var i: usize = 0;
             if (comptime builtin.cpu.arch != .x86_64) {
-                while (i + 4 <= src.len) : (i += 4) {
+                while (i + 4 <= n) : (i += 4) {
                     const x0 = src_ptr[i];
                     const x1 = src_ptr[i + 1];
                     const x2 = src_ptr[i + 2];
@@ -366,15 +377,14 @@ pub fn BlockScatter(comptime T: type, comptime block_keys_count: u32, comptime t
                     pushColdFlush(src_ptr, x3, b3, &write_pos, staging_ptr, flens, counts);
                 }
             }
-            while (i < src.len) : (i += 1) {
+            while (i < n) : (i += 1) {
                 const x = src_ptr[i];
                 const b = classifyOneFloat(sampled, iv, x, &lmin, &lmax);
                 pushColdFlush(src_ptr, x, b, &write_pos, staging_ptr, flens, counts);
             }
             obs_min.* = lmin;
             obs_max.* = lmax;
-            assert(write_pos <= src.len);
-            assert(!(obs_max.* < obs_min.*));
+            assert(write_pos <= n and !(obs_max.* < obs_min.*));
             return write_pos;
         }
 

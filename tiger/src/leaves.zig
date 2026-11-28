@@ -5,12 +5,12 @@ const KeyOps = keys.KeyOps;
 const Intervals = keys.Intervals;
 const SmallSort = @import("networks.zig").SmallSort;
 
-/// L2->L1D zero-stack-array, zero-final-copy leaf finishers (all zero-alloc, zero-recursion, <= 70 lines).
-/// 1. High-density singleton counting sort (>= 8 keys/bin; sparser narrow ranges use LSD digit leaf!).
-/// 2. Two-pass 4x-unrolled LSD digit scatter ping-pong up to 30-bit spans (1B values).
-/// 3. Single-pass 4x-quarter-strided open-addressed sparse placement with adaptive umulh/shift mapping,
-///    hoisted 3-register branchless integer drain (for floats too, via sortable u64 slots!).
-/// 4. L1D-aware histogram scatter + exact-extrema rescan for clustered/skewed leaves + carry-copy sweep.
+/// L2->L1D zero-stack-array, compact sub-512 KiB leaf finishers (zero-alloc, zero-recursion, <= 70 lines).
+/// 1. Direct counting sort for dense narrow integer ranges (u16 counts in L1D).
+/// 2. Two-pass 4x-unrolled LSD digit scatter ping-pong up to 30-bit spans (u16 histograms = 128 KiB).
+/// 3. Single-pass `noalias` open-addressed sparse placement with `overflow[n/32]` spill buffer
+///    and 3-register branchless integer drain (for floats too, via sortable unsigned slots!).
+/// 4. L1D-aware histogram scatter + exact-extrema rescan for crowded/skewed leaves + carry-copy sweep.
 pub fn LeafFinishers(
     comptime T: type,
     comptime count_bins_max: u32,
@@ -46,23 +46,24 @@ pub fn LeafFinishers(
 
         pub const LeafScratch = struct {
             items: []T,
+            overflow: []T,
             leaf_items: []T,
             bitmap: *[placement_bitmap_words]u64,
-            digit_lo: *[digit_bins_max]u32,
-            digit_hi: *[digit_bins_max]u32,
-            offsets_primary: *[count_bins_max + 1]u32,
+            digit_lo: *[digit_bins_max]u16,
+            digit_hi: *[digit_bins_max]u16,
+            offsets_primary: *[count_bins_max + 1]u16,
             leaf_stack: *[leaf_stack_capacity]LeafFrame,
         };
 
-        /// Emits sorted keys directly from exact singleton counts when density >= 8 keys/bin
-        /// (sparser narrow ranges run 5x faster in `tryDigitLsdLeaf`).
+        /// Emits sorted keys directly from exact singleton u16 counts when `span < min(4*n, digit_bins_max)`.
         pub fn trySingletonCount(data: []T, low: T, high: T, ls: LeafScratch) bool {
-            assert(data.len >= 2);
+            assert(data.len >= 2 and data.len <= std.math.maxInt(u16));
             if (comptime Ops.is_float) return false;
             const span = Ops.distance(high, low);
-            if (span >= count_bins_max) return false;
+            const max_span = @min(data.len * 4, @as(usize, digit_bins_max));
+            if (span >= max_span) return false;
             const bins: usize = @intCast(span + 1);
-            if (bins * 8 > data.len) return false;
+            if (bins > data.len and bins > count_bins_max) return false;
 
             const counts = ls.digit_lo[0..bins];
             @memset(counts, 0);
@@ -70,21 +71,20 @@ pub fn LeafFinishers(
 
             var out: usize = 0;
             for (0..bins) |b| {
-                const c = counts[b];
+                const c: usize = counts[b];
                 if (c > 0) {
                     const val = Ops.addOffset(low, @intCast(b));
                     @memset(data[out .. out + c], val);
                     out += c;
                 }
             }
-            assert(out == data.len);
-            assert(!(data[data.len - 1] < data[0]));
+            assert(out == data.len and !(data[data.len - 1] < data[0]));
             return true;
         }
 
         /// Two-pass stable LSD digit scatter ping-pong (`data -> leaf_items -> data`) up to 30-bit spans.
         pub fn tryDigitLsdLeaf(data: []T, low: T, high: T, ls: LeafScratch) bool {
-            assert(data.len >= 2 and data.len <= ls.leaf_items.len);
+            assert(data.len >= 2 and data.len <= ls.leaf_items.len and data.len < std.math.maxInt(u16));
             if (comptime Ops.is_float) return false;
             const span = Ops.distance(high, low);
             if (span == 0) return true;
@@ -102,38 +102,53 @@ pub fn LeafFinishers(
             @memset(lo_off, 0);
             @memset(hi_off, 0);
             const lo_mask: Ops.Unsigned = @as(Ops.Unsigned, @intCast(lo_bins - 1));
+            countDigitHistNoAlias(data.ptr, data.len, low, lo_bits, lo_mask, lo_off.ptr, hi_off.ptr);
+            exclusiveScanU16(lo_off);
+            exclusiveScanU16(hi_off);
+            scatterDigitPassesNoAlias(data.ptr, ls.leaf_items.ptr, data.len, low, lo_bits, lo_mask, lo_off.ptr, hi_off.ptr);
+            assert(!(data[data.len - 1] < data[0]));
+            return true;
+        }
+
+        fn countDigitHistNoAlias(
+            noalias data: [*]const T,
+            n: usize,
+            low: T,
+            lo_bits: Ops.ShiftInt,
+            lo_mask: Ops.Unsigned,
+            noalias lo_off: [*]u16,
+            noalias hi_off: [*]u16,
+        ) void {
+            assert(n >= 2);
             var i: usize = 0;
-            while (i + 4 <= data.len) : (i += 4) {
+            while (i + 4 <= n) : (i += 4) {
                 inline for (0..4) |k| {
                     const d = Ops.distance(data[i + k], low);
                     lo_off[@intCast(d & lo_mask)] += 1;
                     hi_off[@intCast(d >> lo_bits)] += 1;
                 }
             }
-            while (i < data.len) : (i += 1) {
+            while (i < n) : (i += 1) {
                 const d = Ops.distance(data[i], low);
                 lo_off[@intCast(d & lo_mask)] += 1;
                 hi_off[@intCast(d >> lo_bits)] += 1;
             }
-            exclusiveScanInPlace(lo_off);
-            exclusiveScanInPlace(hi_off);
-            scatterDigitPasses(data, ls.leaf_items[0..data.len], low, lo_bits, lo_mask, lo_off, hi_off);
-            assert(!(data[data.len - 1] < data[0]));
-            return true;
+            assert(i == n);
         }
 
-        fn scatterDigitPasses(
-            data: []T,
-            scratch: []T,
+        fn scatterDigitPassesNoAlias(
+            noalias data: [*]T,
+            noalias scratch: [*]T,
+            n: usize,
             low: T,
             lo_bits: Ops.ShiftInt,
             lo_mask: Ops.Unsigned,
-            lo_off: []u32,
-            hi_off: []u32,
+            noalias lo_off: [*]u16,
+            noalias hi_off: [*]u16,
         ) void {
-            assert(data.len == scratch.len and data.len > 0);
+            assert(n >= 2);
             var i: usize = 0;
-            while (i + 4 <= data.len) : (i += 4) {
+            while (i + 4 <= n) : (i += 4) {
                 inline for (0..4) |k| {
                     const x = data[i + k];
                     const b: usize = @intCast(Ops.distance(x, low) & lo_mask);
@@ -142,7 +157,7 @@ pub fn LeafFinishers(
                     scratch[p] = x;
                 }
             }
-            while (i < data.len) : (i += 1) {
+            while (i < n) : (i += 1) {
                 const x = data[i];
                 const b: usize = @intCast(Ops.distance(x, low) & lo_mask);
                 const p = lo_off[b];
@@ -150,7 +165,7 @@ pub fn LeafFinishers(
                 scratch[p] = x;
             }
             i = 0;
-            while (i + 4 <= scratch.len) : (i += 4) {
+            while (i + 4 <= n) : (i += 4) {
                 inline for (0..4) |k| {
                     const x = scratch[i + k];
                     const b: usize = @intCast(Ops.distance(x, low) >> lo_bits);
@@ -159,26 +174,26 @@ pub fn LeafFinishers(
                     data[p] = x;
                 }
             }
-            while (i < scratch.len) : (i += 1) {
+            while (i < n) : (i += 1) {
                 const x = scratch[i];
                 const b: usize = @intCast(Ops.distance(x, low) >> lo_bits);
                 const p = hi_off[b];
                 hi_off[b] = p + 1;
                 data[p] = x;
             }
-            assert(i == scratch.len);
+            assert(i == n);
         }
 
         const PlacementOutcome = enum { sorted, retry_split };
 
-        /// Single-pass 4x-quarter-strided sparse placement with hoisted 3-register branchless drain.
-        /// Targets load factor 0.25..0.50 (halving 10M drain stream while absorbing 110K/110M leaves).
+        /// Single-pass L2-hot sparse placement with `overflow[n/32]` spill buffer and `noalias` drain.
+        /// Works from `n = 64` up to `placement_slots_max / 2` (`alpha <= 0.50`, staying inside 512 KiB).
         pub fn tryPlacementLeaf(data: []T, low: T, high: T, ls: LeafScratch) PlacementOutcome {
-            assert(data.len >= 4096);
-            const min_slots: usize = (data.len * 5 + 1) / 2; // alpha <= 0.40 when pow2 allows; <= 0.50 at L2 cap
+            assert(data.len >= 64);
+            const min_slots: usize = (data.len * 5 + 1) / 2;
             const needed_slots: usize = @min(
                 @as(usize, placement_slots_max),
-                std.math.ceilPowerOfTwoAssert(usize, min_slots),
+                std.math.ceilPowerOfTwoAssert(usize, @max(min_slots, 256)),
             );
             if (data.len * 2 > needed_slots) return .retry_split;
             const slot_count: u32 = @intCast(needed_slots);
@@ -210,14 +225,15 @@ pub fn LeafFinishers(
             }
         };
 
-        fn initIntMap(low: T, high: T, slot_count: u32) IntMap {
+        fn initIntMap(low: T, high: T, slot_count: u32, n: usize) IntMap {
             assert(low < high and std.math.isPowerOfTwo(slot_count));
             const span = Ops.distance(high, low);
             assert(span >= slot_count);
             const span_bits: u32 = Ops.bit_width - @as(u32, @clz(span));
             const slot_bits: u32 = @intCast(std.math.log2_int(u32, slot_count));
             const shift: Ops.ShiftInt = @intCast(span_bits - slot_bits);
-            const use_mulh = (span >> shift) < (slot_count * 7) / 8;
+            const shift_bins = span >> shift;
+            const use_mulh = (shift_bins < (slot_count * 5) / 8) or (n * 3 > shift_bins);
             const recip: Ops.Unsigned = if (use_mulh) blk: {
                 if (comptime @sizeOf(T) == 8) {
                     break :blk @intCast((@as(u128, slot_count) << 64) / (@as(u128, span) + 1));
@@ -237,22 +253,19 @@ pub fn LeafFinishers(
         ) PlacementOutcome {
             assert(low < high and std.math.isPowerOfTwo(slot_count));
             if (Ops.distance(high, low) < slot_count) return .retry_split;
-            const im = initIntMap(low, high, slot_count);
-            const slot_bits: u32 = @intCast(std.math.log2_int(u32, slot_count));
-            const probe = probeDispersedInt(data, im, slot_bits, slot_count);
-            if (probe == .already_sorted) return .sorted;
-            if (probe == .retry_split) return .retry_split;
-
+            const im = initIntMap(low, high, slot_count, data.len);
             const bitmap = ls.bitmap[0..word_count];
-            const slots = ls.items;
             @memset(bitmap, 0);
-            const ok = if (im.use_mulh)
-                scatterPlacementInt4x(true, data, im, slots, bitmap)
+            const max_spill = @min(ls.overflow.len, data.len / 32);
+            const spilled = if (im.use_mulh)
+                scatterPlacementIntNoAlias(true, data.ptr, data.len, im, ls.items.ptr, bitmap.ptr, ls.overflow.ptr, max_spill)
             else
-                scatterPlacementInt4x(false, data, im, slots, bitmap);
-            if (!ok) return .retry_split;
-            assert(bitmapPopcount(bitmap) == data.len);
-            drainPlacementWin3(data, slots, bitmap);
+                scatterPlacementIntNoAlias(false, data.ptr, data.len, im, ls.items.ptr, bitmap.ptr, ls.overflow.ptr, max_spill);
+            const spill_count = spilled orelse return .retry_split;
+            const placed = data.len - spill_count;
+            assert(placed >= 3 and bitmapPopcount(bitmap) == placed);
+            drainPlacementWin3NoAlias(data.ptr, placed, ls.items.ptr, bitmap.ptr, word_count);
+            if (spill_count > 0) mergeOverflowRight(data, placed, ls.overflow[0..spill_count]);
             assert(!(data[data.len - 1] < data[0]));
             return .sorted;
         }
@@ -265,15 +278,19 @@ pub fn LeafFinishers(
             return total;
         }
 
-        fn scatterPlacementInt4x(
+        fn scatterPlacementIntNoAlias(
             comptime use_mulh: bool,
-            data: []const T,
+            noalias data: [*]const T,
+            n: usize,
             im: IntMap,
-            slots: []T,
-            bitmap: []u64,
-        ) bool {
-            assert(data.len >= 4 and bitmap.len >= 2);
-            const q: usize = data.len / 4;
+            noalias slots: [*]T,
+            noalias bitmap: [*]u64,
+            noalias overflow: [*]T,
+            max_spill: usize,
+        ) ?usize {
+            assert(n >= 4);
+            var spilled: usize = 0;
+            const q: usize = n / 4;
             for (0..q) |i| {
                 const x0 = data[i];
                 const x1 = data[i + q];
@@ -283,29 +300,43 @@ pub fn LeafFinishers(
                 const b1 = if (comptime use_mulh) im.mapMulh(x1) else im.mapShift(x1);
                 const b2 = if (comptime use_mulh) im.mapMulh(x2) else im.mapShift(x2);
                 const b3 = if (comptime use_mulh) im.mapMulh(x3) else im.mapShift(x3);
-                if (!placeOne(T, x0, b0, slots, bitmap)) return false;
-                if (!placeOne(T, x1, b1, slots, bitmap)) return false;
-                if (!placeOne(T, x2, b2, slots, bitmap)) return false;
-                if (!placeOne(T, x3, b3, slots, bitmap)) return false;
+                if (!placeOneSpill(T, x0, b0, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                if (!placeOneSpill(T, x1, b1, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                if (!placeOneSpill(T, x2, b2, slots, bitmap, overflow, &spilled, max_spill)) return null;
+                if (!placeOneSpill(T, x3, b3, slots, bitmap, overflow, &spilled, max_spill)) return null;
             }
             var i: usize = q * 4;
-            while (i < data.len) : (i += 1) {
+            while (i < n) : (i += 1) {
                 const x = data[i];
                 const b = if (comptime use_mulh) im.mapMulh(x) else im.mapShift(x);
-                if (!placeOne(T, x, b, slots, bitmap)) return false;
+                if (!placeOneSpill(T, x, b, slots, bitmap, overflow, &spilled, max_spill)) return null;
             }
-            assert(i == data.len);
-            return true;
+            assert(spilled <= max_spill);
+            return spilled;
         }
 
-        inline fn placeOne(comptime S: type, x: S, bin: usize, slots: []S, bitmap: []u64) bool {
+        inline fn placeOneSpill(
+            comptime S: type,
+            x: S,
+            bin: usize,
+            noalias slots: [*]S,
+            noalias bitmap: [*]u64,
+            noalias overflow: [*]S,
+            spilled: *usize,
+            max_spill: usize,
+        ) bool {
             var w = bin >> 6;
             var free_mask = ~bitmap[w] & (~@as(u64, 0) << @as(u6, @intCast(bin & 63)));
             if (free_mask == 0) {
                 @branchHint(.unlikely);
                 w += 1;
                 free_mask = ~bitmap[w];
-                if (free_mask == 0) return false;
+                if (free_mask == 0) {
+                    if (spilled.* >= max_spill) return false;
+                    overflow[spilled.*] = x;
+                    spilled.* += 1;
+                    return true;
+                }
             }
             const bit = @ctz(free_mask);
             bitmap[w] |= @as(u64, 1) << @as(u6, @intCast(bit));
@@ -314,7 +345,7 @@ pub fn LeafFinishers(
         }
 
         /// Linear value-space placement for floats, storing order-preserving unsigned bits in `slots`
-        /// so the 3-register drain runs at 2-cycle integer `cmp/csel` speed instead of 6-cycle `fcmp/fcsel`!
+        /// so the 3-register drain runs at integer `cmp/csel` speed, with `overflow` spill merge.
         fn runPlacementFloat(
             data: []T,
             low: T,
@@ -326,24 +357,35 @@ pub fn LeafFinishers(
             assert(low < high and std.math.isPowerOfTwo(slot_count));
             const iv = Iv.init(low, high, slot_count);
             if (!iv.use_linear_float) return .retry_split;
-            const slot_bits: u32 = @intCast(std.math.log2_int(u32, slot_count));
-            const probe = probeDispersedFloat(data, iv, slot_bits, slot_count);
-            if (probe == .already_sorted) return .sorted;
-            if (probe == .retry_split) return .retry_split;
-
             const bitmap = ls.bitmap[0..word_count];
-            const u_slots: []Ops.Unsigned = @as([*]Ops.Unsigned, @ptrCast(ls.items.ptr))[0..ls.items.len];
+            const u_slots: [*]Ops.Unsigned = @ptrCast(ls.items.ptr);
+            const u_ovf: [*]Ops.Unsigned = @ptrCast(ls.overflow.ptr);
             @memset(bitmap, 0);
-            if (!scatterPlacementFloat4x(data, iv, u_slots, bitmap)) return .retry_split;
-            assert(bitmapPopcount(bitmap) == data.len);
-            drainPlacementWin3Float(data, u_slots, bitmap);
+            const max_spill = @min(ls.overflow.len, data.len / 32);
+            const spill_count = scatterPlacementFloatNoAlias(data.ptr, data.len, iv, u_slots, bitmap.ptr, u_ovf, max_spill) orelse return .retry_split;
+            const placed = data.len - spill_count;
+            assert(placed >= 3 and bitmapPopcount(bitmap) == placed);
+            drainPlacementWin3FloatNoAlias(data.ptr, placed, u_slots, bitmap.ptr, word_count);
+            if (spill_count > 0) {
+                for (0..spill_count) |k| ls.overflow[k] = Ops.fromSortable(u_ovf[k]);
+                mergeOverflowRight(data, placed, ls.overflow[0..spill_count]);
+            }
             assert(!(data[data.len - 1] < data[0]));
             return .sorted;
         }
 
-        fn scatterPlacementFloat4x(data: []const T, iv: Iv, u_slots: []Ops.Unsigned, bitmap: []u64) bool {
-            assert(data.len >= 4 and bitmap.len >= 2);
-            const q: usize = data.len / 4;
+        fn scatterPlacementFloatNoAlias(
+            noalias data: [*]const T,
+            n: usize,
+            iv: Iv,
+            noalias u_slots: [*]Ops.Unsigned,
+            noalias bitmap: [*]u64,
+            noalias u_ovf: [*]Ops.Unsigned,
+            max_spill: usize,
+        ) ?usize {
+            assert(n >= 4);
+            var spilled: usize = 0;
+            const q: usize = n / 4;
             for (0..q) |i| {
                 const x0 = data[i];
                 const x1 = data[i + q];
@@ -353,101 +395,49 @@ pub fn LeafFinishers(
                 const b1: usize = iv.classify(x1);
                 const b2: usize = iv.classify(x2);
                 const b3: usize = iv.classify(x3);
-                if (!placeOne(Ops.Unsigned, Ops.toSortable(x0), b0, u_slots, bitmap)) return false;
-                if (!placeOne(Ops.Unsigned, Ops.toSortable(x1), b1, u_slots, bitmap)) return false;
-                if (!placeOne(Ops.Unsigned, Ops.toSortable(x2), b2, u_slots, bitmap)) return false;
-                if (!placeOne(Ops.Unsigned, Ops.toSortable(x3), b3, u_slots, bitmap)) return false;
+                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x0), b0, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x1), b1, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x2), b2, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
+                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x3), b3, u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
             }
             var i: usize = q * 4;
-            while (i < data.len) : (i += 1) {
-                if (!placeOne(Ops.Unsigned, Ops.toSortable(data[i]), iv.classify(data[i]), u_slots, bitmap)) return false;
+            while (i < n) : (i += 1) {
+                const x = data[i];
+                if (!placeOneSpill(Ops.Unsigned, Ops.toSortable(x), iv.classify(x), u_slots, bitmap, u_ovf, &spilled, max_spill)) return null;
             }
-            assert(i == data.len);
-            return true;
+            assert(spilled <= max_spill);
+            return spilled;
         }
 
-        const ProbeResult = enum { proceed, already_sorted, retry_split };
-
-        /// Jittered 32-stratum dispersion & sliding-quartile peak-density probe.
-        /// Rejects guaranteed-collision bell/exponential/lognormal curves (<0.07% false reject on uniform)
-        /// and high-duplicate leaves before touching placement slots.
-        fn probeDispersedInt(data: []const T, im: IntMap, slot_bits: u32, slot_count: u32) ProbeResult {
-            assert(data.len >= 64 and slot_bits >= 5);
-            const step = (data.len - 1) / 32;
-            const q_shift: u5 = @intCast(slot_bits - 5);
-            var rng: u32 = 0x517C_C1B7;
-            var local_desc: u32 = 0;
-            var macro_desc: u32 = 0;
-            var q_mask: u32 = 0;
-            var oct: [8]u8 = @splat(0);
-            var prev = data[0];
-            for (0..32) |j| {
-                const idx = j * step + keys.jitteredOffset(&rng, step);
-                const cur = data[idx];
-                local_desc += @intFromBool(data[idx + 1] < cur);
-                if (j > 0) macro_desc += @intFromBool(cur < prev);
-                prev = cur;
-                const bin: u32 = @intCast(if (im.use_mulh) im.mapMulh(cur) else im.mapShift(cur));
-                const q5: u5 = @intCast(bin >> q_shift);
-                q_mask |= @as(u32, 1) << q5;
-                oct[q5 >> 2] += 1;
+        fn mergeOverflowRight(data: []T, placed: usize, overflow: []T) void {
+            assert(overflow.len > 0 and placed + overflow.len == data.len);
+            Small.iterativeIntroSort(overflow);
+            var a: usize = placed;
+            var b: usize = overflow.len;
+            var dst: usize = data.len;
+            while (a > 0 and b > 0) {
+                dst -= 1;
+                if (overflow[b - 1] < data[a - 1]) {
+                    a -= 1;
+                    data[dst] = data[a];
+                } else {
+                    b -= 1;
+                    data[dst] = overflow[b];
+                }
             }
-            if (local_desc == 0 and macro_desc == 0 and isSorted(data)) return .already_sorted;
-            return judgeSpread(q_mask, &oct, data.len, slot_count);
-        }
-
-        fn probeDispersedFloat(data: []const T, iv: Iv, slot_bits: u32, slot_count: u32) ProbeResult {
-            assert(data.len >= 64 and slot_bits >= 5);
-            const step = (data.len - 1) / 32;
-            const q_shift: u5 = @intCast(slot_bits - 5);
-            var rng: u32 = 0x517C_C1B7;
-            var local_desc: u32 = 0;
-            var macro_desc: u32 = 0;
-            var q_mask: u32 = 0;
-            var oct: [8]u8 = @splat(0);
-            var prev = data[0];
-            for (0..32) |j| {
-                const idx = j * step + keys.jitteredOffset(&rng, step);
-                const cur = data[idx];
-                local_desc += @intFromBool(data[idx + 1] < cur);
-                if (j > 0) macro_desc += @intFromBool(cur < prev);
-                prev = cur;
-                const bin: u32 = iv.classify(cur);
-                const q5: u5 = @intCast(bin >> q_shift);
-                q_mask |= @as(u32, 1) << q5;
-                oct[q5 >> 2] += 1;
-            }
-            if (local_desc == 0 and macro_desc == 0 and isSorted(data)) return .already_sorted;
-            return judgeSpread(q_mask, &oct, data.len, slot_count);
-        }
-
-        fn judgeSpread(q_mask: u32, oct: *const [8]u8, n: usize, slot_count: u32) ProbeResult {
-            assert(n >= 64 and slot_count >= 64);
-            const min_quantiles: u32 = if (n * 4 > slot_count) 15 else 10;
-            if (@popCount(q_mask) < min_quantiles) return .retry_split;
-            var max_pair: u32 = 0;
-            for (0..7) |k| {
-                const pair = @as(u32, oct[k]) + @as(u32, oct[k + 1]);
-                if (pair > max_pair) max_pair = pair;
-            }
-            assert(max_pair <= 32);
-            if (n * 4 > slot_count and max_pair >= 18) return .retry_split;
-            return .proceed;
-        }
-
-        fn isSorted(data: []const T) bool {
-            assert(data.len >= 2);
-            var i: usize = 1;
-            while (i < data.len) : (i += 1) {
-                if (data[i] < data[i - 1]) return false;
-            }
+            if (b > 0) @memcpy(data[0..b], overflow[0..b]);
             assert(!(data[data.len - 1] < data[0]));
-            return true;
         }
 
-        /// Hoisted 3-register branchless sliding-window bitmap drain (integer keys).
-        fn drainPlacementWin3(data: []T, slots: []const T, bitmap: []const u64) void {
-            assert(data.len >= 3 and bitmap.len > 0);
+        /// Hoisted 3-register branchless sliding-window bitmap drain (integer keys, `noalias`).
+        fn drainPlacementWin3NoAlias(
+            noalias data: [*]T,
+            placed: usize,
+            noalias slots: [*]const T,
+            noalias bitmap: [*]const u64,
+            word_count: usize,
+        ) void {
+            assert(placed >= 3 and word_count > 0);
             var p3: T = undefined;
             var p2: T = undefined;
             var p1: T = undefined;
@@ -456,7 +446,7 @@ pub fn LeafFinishers(
             var seen: u32 = 0;
             while (seen < 3) : (seen += 1) {
                 while (bits == 0) {
-                    assert(w < bitmap.len);
+                    assert(w < word_count);
                     bits = bitmap[w];
                     w += 1;
                 }
@@ -488,7 +478,7 @@ pub fn LeafFinishers(
                         p1 = hi1;
                     }
                 }
-                if (w >= bitmap.len) break;
+                if (w >= word_count) break;
                 bits = bitmap[w];
                 cur_base = w << 6;
                 w += 1;
@@ -496,14 +486,20 @@ pub fn LeafFinishers(
             data[out] = p3;
             data[out + 1] = p2;
             data[out + 2] = p1;
-            assert(out + 3 == data.len);
+            assert(out + 3 == placed);
         }
 
-        /// Hoisted 3-register integer drain for floats stored as sortable unsigned words.
-        fn drainPlacementWin3Float(data: []T, u_slots: []const Ops.Unsigned, bitmap: []const u64) void {
+        /// Hoisted 3-register integer drain for floats stored as sortable unsigned words (`noalias`).
+        fn drainPlacementWin3FloatNoAlias(
+            noalias data: [*]T,
+            placed: usize,
+            noalias u_slots: [*]const Ops.Unsigned,
+            noalias bitmap: [*]const u64,
+            word_count: usize,
+        ) void {
             const U = Ops.Unsigned;
-            assert(data.len >= 3 and bitmap.len > 0);
-            const u_data: []U = @as([*]U, @ptrCast(data.ptr))[0..data.len];
+            assert(placed >= 3 and word_count > 0);
+            const u_data: [*]U = @ptrCast(data);
             var p3: U = undefined;
             var p2: U = undefined;
             var p1: U = undefined;
@@ -512,7 +508,7 @@ pub fn LeafFinishers(
             var seen: u32 = 0;
             while (seen < 3) : (seen += 1) {
                 while (bits == 0) {
-                    assert(w < bitmap.len);
+                    assert(w < word_count);
                     bits = bitmap[w];
                     w += 1;
                 }
@@ -544,7 +540,7 @@ pub fn LeafFinishers(
                         p1 = hi1;
                     }
                 }
-                if (w >= bitmap.len) break;
+                if (w >= word_count) break;
                 bits = bitmap[w];
                 cur_base = w << 6;
                 w += 1;
@@ -552,8 +548,8 @@ pub fn LeafFinishers(
             u_data[out] = p3;
             u_data[out + 1] = p2;
             u_data[out + 2] = p1;
-            assert(out + 3 == data.len);
-            for (u_data, 0..) |u, idx| data[idx] = Ops.fromSortable(u);
+            assert(out + 3 == placed);
+            for (0..placed) |idx| data[idx] = Ops.fromSortable(u_data[idx]);
         }
 
         inline fn seedWindow3(comptime S: type, p3: *S, p2: *S, p1: *S, seen: u32, x: S) void {
@@ -572,18 +568,17 @@ pub fn LeafFinishers(
             }
         }
 
-        fn insertDeep(comptime S: type, data: []S, out: usize, value: S) void {
-            assert(out < data.len);
+        fn insertDeep(comptime S: type, data: [*]S, out: usize, value: S) void {
             var pos = out;
             while (pos > 0 and value < data[pos - 1]) : (pos -= 1) {
                 data[pos] = data[pos - 1];
             }
             data[pos] = value;
             assert(pos <= out);
+            assert(pos == 0 or !(value < data[pos - 1]));
         }
 
         /// Main zero-recursion, zero-stack-frame L2->L1D leaf finisher (uses `ls.leaf_stack`).
-        /// Rescans exact extrema before falling back to histogram split so tight clusters finish in 1 pass!
         pub fn finishLeaf(data: []T, low: T, high: T, ls: LeafScratch, allow_placement: bool) void {
             assert(data.len <= ls.leaf_items.len);
             const stack = ls.leaf_stack;
@@ -607,7 +602,7 @@ pub fn LeafFinishers(
                 }
                 var cur_lo = f.lo;
                 var cur_hi = f.hi;
-                if (sl.len >= 512 and (f.passes > 0 or sl.len < 65_536)) {
+                if (sl.len >= 256) {
                     const ex = scanMinMax(sl);
                     if (ex.lo == ex.hi) continue;
                     const shrank = rangeShrank4x(f.lo, f.hi, ex.lo, ex.hi);
@@ -624,7 +619,7 @@ pub fn LeafFinishers(
             assert(sl.len > 64 and !(hi < lo));
             if (trySingletonCount(sl, lo, hi, ls)) return true;
             if (tryDigitLsdLeaf(sl, lo, hi, ls)) return true;
-            if (allow_placement and sl.len >= 4096 and tryPlacementLeaf(sl, lo, hi, ls) == .sorted) return true;
+            if (allow_placement and tryPlacementLeaf(sl, lo, hi, ls) == .sorted) return true;
             assert(sl.len <= ls.leaf_items.len);
             return false;
         }
@@ -642,9 +637,7 @@ pub fn LeafFinishers(
             return new_sp < (old_sp >> 2);
         }
 
-        /// L1D-aware histogram scatter: uses 256 bins when `sl` exceeds L1D (>16K keys) so active
-        /// write streams stay L1D-resident (32 KiB), and full fanout (up to `count_bins_max`) once
-        /// children fit inside L1D.
+        /// L1D-aware histogram scatter: splits crowded leaves cleanly with u16 counts/offsets.
         fn splitAndFinishLeaf(
             base: usize,
             sl: []T,
@@ -656,9 +649,9 @@ pub fn LeafFinishers(
             stack: *[leaf_stack_capacity]LeafFrame,
             sp: *usize,
         ) void {
-            assert(sl.len > 64 and sl.len <= ls.leaf_items.len);
-            const max_b: usize = if (sl.len <= 16_384) @as(usize, count_bins_max) else 256;
-            const raw_bins: u32 = @intCast(@min(@max(sl.len, 16), max_b));
+            assert(sl.len > 64 and sl.len <= ls.leaf_items.len and sl.len < std.math.maxInt(u16));
+            const max_b: usize = if (sl.len <= 8_192) @as(usize, count_bins_max) else 256;
+            const raw_bins: u32 = @intCast(@min(@max(sl.len / 8, 16), max_b));
             const target_pow2: u32 = std.math.floorPowerOfTwo(u32, raw_bins);
             const iv = Iv.init(lo, hi, target_pow2);
             const bins: usize = iv.bins_count;
@@ -682,12 +675,12 @@ pub fn LeafFinishers(
         }
 
         fn prefixSumAndTrackLarge(
-            counts: []const u32,
-            offs: []u32,
-            large_bins: []u32,
+            counts: []const u16,
+            offs: []u16,
+            large_bins: []u16,
         ) struct { large_count: usize, crowded_count: usize } {
             assert(offs.len == counts.len + 1 and large_bins.len == counts.len);
-            var sum: u32 = 0;
+            var sum: u16 = 0;
             var large_n: usize = 0;
             var crowded_n: usize = 0;
             for (0..counts.len) |i| {
@@ -722,7 +715,7 @@ pub fn LeafFinishers(
             base: usize,
             sl: []T,
             iv: Iv,
-            o: []const u32,
+            o: []const u16,
             stagnant: u8,
             passes: u8,
             stack: *[leaf_stack_capacity]LeafFrame,
@@ -759,13 +752,13 @@ pub fn LeafFinishers(
             assert(sp.* <= stack.len);
         }
 
-        fn count4x(data: []const T, iv: Iv, counts: []u32) void {
+        fn count4x(data: []const T, iv: Iv, counts: []u16) void {
             assert(data.len > 0 and counts.len == iv.bins_count);
             if (comptime !Ops.is_float) {
                 if (iv.use_mulh) {
-                    count4xInt(true, data, iv, counts);
+                    count4xIntNoAlias(true, data.ptr, data.len, iv, counts.ptr);
                 } else {
-                    count4xInt(false, data, iv, counts);
+                    count4xIntNoAlias(false, data.ptr, data.len, iv, counts.ptr);
                 }
                 return;
             }
@@ -780,13 +773,13 @@ pub fn LeafFinishers(
             assert(i == data.len);
         }
 
-        fn count4xInt(comptime use_mulh: bool, data: []const T, iv: Iv, counts: []u32) void {
-            assert(data.len > 0 and counts.len == iv.bins_count);
+        fn count4xIntNoAlias(comptime use_mulh: bool, noalias data: [*]const T, n: usize, iv: Iv, noalias counts: [*]u16) void {
+            assert(n > 0);
             const low_u = iv.sortable_low;
             const shift = iv.shift_bits;
             const recip = iv.recip;
             var i: usize = 0;
-            while (i + 4 <= data.len) : (i += 4) {
+            while (i + 4 <= n) : (i += 4) {
                 inline for (0..4) |k| {
                     const d: Ops.Unsigned = @as(Ops.Unsigned, @bitCast(data[i + k])) -% low_u;
                     const b: usize = if (comptime use_mulh)
@@ -796,7 +789,7 @@ pub fn LeafFinishers(
                     counts[b] += 1;
                 }
             }
-            while (i < data.len) : (i += 1) {
+            while (i < n) : (i += 1) {
                 const d: Ops.Unsigned = @as(Ops.Unsigned, @bitCast(data[i])) -% low_u;
                 const b: usize = if (comptime use_mulh)
                     (if (comptime @sizeOf(T) == 8) @intCast((@as(u128, d) * @as(u128, recip)) >> 64) else @intCast((@as(u64, d) * @as(u64, recip)) >> 32))
@@ -804,17 +797,17 @@ pub fn LeafFinishers(
                     @intCast(d >> shift);
                 counts[b] += 1;
             }
-            assert(i == data.len);
+            assert(i == n);
         }
 
-        fn scatterToScratch(data: []const T, scratch: []T, iv: Iv, starts: []const u32, w: []u32) void {
+        fn scatterToScratch(data: []const T, scratch: []T, iv: Iv, starts: []const u16, w: []u16) void {
             assert(data.len == scratch.len and starts.len == w.len);
             @memcpy(w, starts);
             if (comptime !Ops.is_float) {
                 if (iv.use_mulh) {
-                    scatterToScratchInt(true, data, scratch, iv, w);
+                    scatterToScratchIntNoAlias(true, data.ptr, scratch.ptr, data.len, iv, w.ptr);
                 } else {
-                    scatterToScratchInt(false, data, scratch, iv, w);
+                    scatterToScratchIntNoAlias(false, data.ptr, scratch.ptr, data.len, iv, w.ptr);
                 }
                 return;
             }
@@ -838,13 +831,13 @@ pub fn LeafFinishers(
             assert(i == data.len);
         }
 
-        fn scatterToScratchInt(comptime use_mulh: bool, data: []const T, scratch: []T, iv: Iv, w: []u32) void {
-            assert(data.len == scratch.len and data.len > 0);
+        fn scatterToScratchIntNoAlias(comptime use_mulh: bool, noalias data: [*]const T, noalias scratch: [*]T, n: usize, iv: Iv, noalias w: [*]u16) void {
+            assert(n > 0);
             const low_u = iv.sortable_low;
             const shift = iv.shift_bits;
             const recip = iv.recip;
             var i: usize = 0;
-            while (i + 4 <= data.len) : (i += 4) {
+            while (i + 4 <= n) : (i += 4) {
                 inline for (0..4) |k| {
                     const x = data[i + k];
                     const d: Ops.Unsigned = @as(Ops.Unsigned, @bitCast(x)) -% low_u;
@@ -857,7 +850,7 @@ pub fn LeafFinishers(
                     scratch[p] = x;
                 }
             }
-            while (i < data.len) : (i += 1) {
+            while (i < n) : (i += 1) {
                 const x = data[i];
                 const d: Ops.Unsigned = @as(Ops.Unsigned, @bitCast(x)) -% low_u;
                 const b: usize = if (comptime use_mulh)
@@ -868,7 +861,7 @@ pub fn LeafFinishers(
                 w[b] = p + 1;
                 scratch[p] = x;
             }
-            assert(i == data.len);
+            assert(i == n);
         }
 
         fn scanMinMax(data: []const T) Bounds {
@@ -883,9 +876,9 @@ pub fn LeafFinishers(
             return .{ .lo = lo, .hi = hi };
         }
 
-        fn exclusiveScanInPlace(buf: []u32) void {
+        fn exclusiveScanU16(buf: []u16) void {
             assert(buf.len > 0);
-            var sum: u32 = 0;
+            var sum: u16 = 0;
             for (buf) |*v| {
                 const c = v.*;
                 v.* = sum;

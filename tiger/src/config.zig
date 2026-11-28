@@ -1,31 +1,30 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-/// Compile-time cache geometry and strict memory budgets for TigerStyle NFS Sort.
-/// All scratch capacities are fixed constants derived solely from cache sizes so
-/// total auxiliary space is strictly O(1) (hence trivially O(log n)) with zero
-/// dynamic allocation during sorting.
+/// Compile-time cache geometry and strict sub-896 KiB memory budgets for TigerStyle NFS Sort.
+/// All scratch capacities are fixed constants derived solely from cache sizes so total
+/// auxiliary space is strictly O(1) (<= 896 KiB) with zero dynamic allocation during sorting.
 pub const CacheGeometry = struct {
     cache_line_bytes: u32,
     l1d_bytes: u32,
     l2_bytes: u32,
     scratch_budget_bytes: u32,
 
-    /// Native Apple M4 Max P-core geometry (128B line, 128KiB L1D, 16MiB shared L2).
-    /// Total Workspace (~2.15 MiB) stays strictly below Filip's 2.36 MiB workspace.
+    /// Compact portable geometry (<= 896 KiB total Workspace, 512 KiB L2-hot scratch union).
+    /// Fits completely inside AMD Zen 5's 1 MiB private L2 and Apple Silicon's shared L2.
     pub const apple_silicon = CacheGeometry{
-        .cache_line_bytes = 128,
-        .l1d_bytes = 128 * 1024,
-        .l2_bytes = 16 * 1024 * 1024,
-        .scratch_budget_bytes = 2 * 1024 * 1024,
+        .cache_line_bytes = 64,
+        .l1d_bytes = 48 * 1024,
+        .l2_bytes = 1024 * 1024,
+        .scratch_budget_bytes = 512 * 1024,
     };
 
-    /// x86-64 cache-budget proxy matching Filip's bench/results/nfs-classic-r3.md.
+    /// Compact x86-64 geometry matching the <= 896 KiB cross-architecture cap.
     pub const x86_proxy = CacheGeometry{
         .cache_line_bytes = 64,
         .l1d_bytes = 48 * 1024,
         .l2_bytes = 1024 * 1024,
-        .scratch_budget_bytes = 1024 * 1024,
+        .scratch_budget_bytes = 512 * 1024,
     };
 
     pub fn validate(comptime self: CacheGeometry) void {
@@ -33,8 +32,8 @@ pub const CacheGeometry = struct {
         assert(self.cache_line_bytes >= 64);
         assert(self.l1d_bytes >= 32 * 1024);
         assert(self.l2_bytes >= 512 * 1024);
-        assert(self.scratch_budget_bytes >= 512 * 1024);
-        assert(self.scratch_budget_bytes <= 2 * 1024 * 1024);
+        assert(self.scratch_budget_bytes >= 256 * 1024);
+        assert(self.scratch_budget_bytes <= 768 * 1024);
     }
 };
 
@@ -47,12 +46,8 @@ pub fn DerivedParams(comptime T: type, comptime geom: CacheGeometry) type {
         pub const key_bytes: u32 = @sizeOf(T);
         pub const cache_line_bytes: u32 = geom.cache_line_bytes;
 
-        /// Block size aligned to cache lines: 2048B on Apple Silicon (256 u64s, halving
-        /// Pass 1 block-permutation DTLB jumps!), 512B on x86 proxy (64 u64s).
-        pub const block_bytes: u32 = if (geom.cache_line_bytes >= 128)
-            16 * geom.cache_line_bytes
-        else
-            8 * geom.cache_line_bytes;
+        /// Block size aligned to cache lines: 512 B (64 u64s / 128 u32s) gives 1024 buckets in 512 KiB.
+        pub const block_bytes: u32 = 8 * geom.cache_line_bytes;
         pub const block_keys_count: u32 = block_bytes / key_bytes;
 
         /// Maximum equal-width core buckets (power of two); +2 reserves fused outlier buckets.
@@ -63,44 +58,36 @@ pub fn DerivedParams(comptime T: type, comptime geom: CacheGeometry) type {
         };
         pub const total_buckets_max: u32 = core_buckets_max + 2;
 
-        /// Shared 2 MiB scratch buffer (262,144 u64s + 64 guard slots on Apple Silicon).
+        /// Shared 512 KiB placement table (65,536 u64s / 131,072 u32s) + guard + overflow spill.
         pub const placement_slots_max: u32 = std.math.floorPowerOfTwo(
             u32,
             geom.scratch_budget_bytes / key_bytes,
         );
         pub const placement_guard_slots: u32 = 64;
+        pub const placement_overflow_max: u32 = placement_slots_max / 32;
         pub const placement_bitmap_words: u32 = (placement_slots_max / 64) + 2;
 
-        /// Max leaf keys handled directly in L2: up to 131,072 u64s (alpha <= 0.50 in 262K slots),
-        /// eliminating the 110K and 110M re-partition cliffs while staying inside 2 MiB scratch.
-        pub const placement_keys_max: u32 = @min(placement_slots_max / 2, 131_072);
+        /// Max leaf keys handled directly in L2: 32,768 u64s or 65,472 u32s (always fits in u16 histograms).
+        pub const placement_keys_max: u32 = @min(placement_slots_max / 2, 65_472);
         pub const leaf_keys_max: u32 = placement_keys_max;
         /// Aligned low-half item buffer capacity for digit/histogram leaves (disjoint from upper tables).
         pub const leaf_items_cap: u32 = ((leaf_keys_max + 63) & ~@as(u32, 63));
 
         pub const scratch_keys_count: u32 = @max(
             total_buckets_max * block_keys_count,
-            placement_slots_max + placement_guard_slots,
+            placement_slots_max + placement_guard_slots + placement_overflow_max,
         );
 
-        /// Counting / 2-pass LSD digit tables (shared in upper half of the 2 MiB scratch region!):
-        /// 32,768 bins on Apple Silicon covers up to 30-bit integer spans (1B values).
-        pub const count_bins_max: u32 = std.math.floorPowerOfTwo(
-            u32,
-            @min(geom.l1d_bytes / 4, 8192),
-        );
-        pub const digit_bins_max: u32 = std.math.floorPowerOfTwo(
-            u32,
-            @min(geom.l2_bytes / (16 * @sizeOf(u32)), 32_768),
-        );
+        /// Counting / 2-pass LSD u16 digit tables (shared inside 528 KiB ScratchMem union):
+        /// 32,768 bins covers up to 30-bit integer spans (1B values) in just 128 KiB!
+        pub const count_bins_max: u32 = 8192;
+        pub const digit_bins_max: u32 = 32_768;
 
-        /// Open-addressed duplicate hash table capacities (backed by ScratchMem union, 0 stack!).
-        /// Fast L1D mode uses 4,096 slots (<=1,024 distinct); L2 mode uses 32,768 slots (<=12,288 distinct).
-        pub const dup_small_slots: u32 = if (geom.l1d_bytes >= 128 * 1024) 4096 else 2048;
+        /// Open-addressed duplicate hash table capacities (backed by ScratchMem union, u32 counts, 448 KiB).
         pub const dup_large_slots: u32 = 32_768;
-        pub const dup_large_max_distinct: u32 = 12_288;
+        pub const dup_large_max_distinct: u32 = 16_384;
 
-        /// Explicit bounded work-stack and leaf-stack capacities (zero recursion, 0 large stack arrays!).
+        /// Explicit bounded work-stack and leaf-stack capacities (zero recursion, < 4 KiB call stack).
         pub const work_stack_capacity: u32 = 1280;
         pub const leaf_stack_capacity: u32 = 1024;
         pub const stagnant_passes_max: u32 = 2;
@@ -116,11 +103,10 @@ pub fn DerivedParams(comptime T: type, comptime geom: CacheGeometry) type {
             assert(core_buckets_max >= 256);
             assert(std.math.isPowerOfTwo(placement_slots_max));
             assert(placement_slots_max >= 65_536);
-            assert(leaf_keys_max >= 16_384);
+            assert(leaf_keys_max >= 16_384 and leaf_keys_max <= 65_472);
             assert(work_stack_capacity >= total_buckets_max);
             assert(std.math.isPowerOfTwo(digit_bins_max));
             assert(digit_bins_max >= 8192);
-            assert(std.math.isPowerOfTwo(dup_small_slots));
             assert(std.math.isPowerOfTwo(dup_large_slots));
         }
     };
