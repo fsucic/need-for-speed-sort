@@ -541,9 +541,9 @@ pub fn RunOps(comptime T: type) type {
             return cookKimExtractAndMerge(data, scratch, {}, {});
         }
 
-        /// Bounded-scratch near-sorted handler: runs 8-key SIMD Cook-Kim directly when displaced
-        /// keys fit in `scratch`, or splits via 99%-read-only iterative Hoare partitioning so even
-        /// 100M nearly-sorted arrays finish inside 512 KiB scratch without falling back to full scatter!
+        /// Bounded-scratch near-sorted handler: runs 8-key SIMD Cook-Kim for low disorder (`breaks <= 8`)
+        /// or 1-key-lookahead scalar repair for moderate disorder (`nearlysorted5`), splitting via iterative
+        /// Hoare partitioning so even 100M nearly-sorted arrays finish inside 512 KiB scratch!
         pub fn tryNearlySortedSplit(
             data: []T,
             scratch: []T,
@@ -552,13 +552,20 @@ pub fn RunOps(comptime T: type) type {
         ) bool {
             assert(data.len >= 128);
             assert(scratch.len >= 1024);
-            if (probeOrderedDisplaced(data) == null) return false;
+            if (!looksNearlyOrdered(data)) return false;
             const breaks = refineOrderedBreaks(data);
             const target_chunk: usize = (@as(usize, scratch.len) * 192) / (1 + breaks);
-            if (data.len <= target_chunk) {
-                return cookKimExtractAndMerge(data, scratch, ctx, sort_general_fn);
+            if (breaks <= 8) {
+                if (data.len <= target_chunk) {
+                    return cookKimExtractAndMerge(data, scratch, ctx, sort_general_fn);
+                }
+                splitOrderedIterative(true, data, scratch, target_chunk, ctx, sort_general_fn);
+            } else {
+                if (data.len <= target_chunk) {
+                    return cookKimScalarRepair(data, scratch, ctx, sort_general_fn);
+                }
+                splitOrderedIterative(false, data, scratch, target_chunk, ctx, sort_general_fn);
             }
-            splitOrderedIterative(data, scratch, target_chunk, ctx, sort_general_fn);
             assert(!(data[data.len - 1] < data[0]));
             return true;
         }
@@ -576,6 +583,7 @@ pub fn RunOps(comptime T: type) type {
         }
 
         fn splitOrderedIterative(
+            comptime batched: bool,
             data: []T,
             scratch: []T,
             target_chunk: usize,
@@ -596,9 +604,11 @@ pub fn RunOps(comptime T: type) type {
                     continue;
                 }
                 if (slice.len <= target_chunk or slice.len <= scratch.len) {
-                    if (!cookKimExtractAndMerge(slice, scratch, ctx, sort_general_fn)) {
-                        sort_general_fn(ctx, slice);
-                    }
+                    const ok = if (comptime batched)
+                        cookKimExtractAndMerge(slice, scratch, ctx, sort_general_fn)
+                    else
+                        cookKimScalarRepair(slice, scratch, ctx, sort_general_fn);
+                    if (!ok) sort_general_fn(ctx, slice);
                     continue;
                 }
                 const a = slice[slice.len / 4];
@@ -759,6 +769,104 @@ pub fn RunOps(comptime T: type) type {
                 consec_drops.* = 0;
             }
             return true;
+        }
+
+        /// 1-key-lookahead Cook-Kim repair for moderate disorder (`nearlysorted5`, up to n/6 displaced).
+        /// Preserves exact multiset `data[0..kept] U scratch[0..disp] U data[r..n]` on every bailout.
+        fn cookKimScalarRepair(
+            data: []T,
+            scratch: []T,
+            ctx: anytype,
+            comptime sort_general_fn: anytype,
+        ) bool {
+            assert(data.len >= 32 and scratch.len >= 64);
+            const budget = @min(scratch.len, @max(data.len / 6, @as(usize, 32)));
+            const res = extractScalarNoAlias(data.ptr, data.len, scratch.ptr, budget);
+            if (!res.ok) return false;
+            const kept_len = res.kept;
+            const disp_len = data.len - kept_len;
+            if (disp_len == 0) return true;
+            if (@TypeOf(ctx) != void and disp_len >= 128) {
+                @memcpy(data[kept_len..data.len], scratch[0..disp_len]);
+                sort_general_fn(ctx, data[kept_len..data.len]);
+                @memcpy(scratch[0..disp_len], data[kept_len..data.len]);
+            } else {
+                Small.iterativeIntroSort(scratch[0..disp_len]);
+            }
+            mergeScalarRightNoAlias(data.ptr, kept_len, scratch.ptr, disp_len);
+            assert(!(data[data.len - 1] < data[0]));
+            return true;
+        }
+
+        const ExtractResult = struct { ok: bool, kept: usize };
+
+        fn extractScalarNoAlias(noalias data: [*]T, n: usize, noalias scratch: [*]T, budget: usize) ExtractResult {
+            assert(n >= 32 and budget >= 32);
+            var kept_len: usize = 1;
+            var disp_len: usize = 0;
+            var last_kept: T = data[0];
+            for (1..n) |r| {
+                const x = data[r];
+                if (!(x < last_kept)) {
+                    @branchHint(.likely);
+                    data[kept_len] = x;
+                    kept_len += 1;
+                    last_kept = x;
+                    continue;
+                }
+                if (disp_len + 2 > budget) {
+                    @memcpy(data[kept_len .. kept_len + disp_len], scratch[0..disp_len]);
+                    return .{ .ok = false, .kept = 0 };
+                }
+                if (r + 1 == n or data[r + 1] < last_kept) {
+                    kept_len -= 1;
+                    scratch[disp_len] = last_kept;
+                    disp_len += 1;
+                    if (kept_len == 0 or !(x < data[kept_len - 1])) {
+                        data[kept_len] = x;
+                        kept_len += 1;
+                        last_kept = x;
+                        continue;
+                    }
+                    last_kept = data[kept_len - 1];
+                }
+                scratch[disp_len] = x;
+                disp_len += 1;
+            }
+            assert(kept_len + disp_len == n);
+            return .{ .ok = true, .kept = kept_len };
+        }
+
+        fn mergeScalarRightNoAlias(noalias data: [*]T, kept_len: usize, noalias disp: [*]const T, disp_len: usize) void {
+            assert(disp_len > 0);
+            var a: usize = kept_len;
+            var b: usize = disp_len;
+            var dst: usize = kept_len + disp_len;
+            while (a > 0 and b > 0) {
+                dst -= 1;
+                const av = data[a - 1];
+                const bv = disp[b - 1];
+                const take_a = bv < av;
+                data[dst] = if (take_a) av else bv;
+                a -= @intFromBool(take_a);
+                b -= @intFromBool(!take_a);
+            }
+            if (b > 0) @memcpy(data[0..b], disp[0..b]);
+            assert(!(data[kept_len + disp_len - 1] < data[0]));
+        }
+
+        fn looksNearlyOrdered(data: []const T) bool {
+            assert(data.len >= 128);
+            const step = (data.len - 2) / 64;
+            assert(step >= 1);
+            var adjacent: u32 = 0;
+            var distant: u32 = 0;
+            for (0..64) |i| {
+                const j = i * step;
+                adjacent += @intFromBool(data[j + 1] < data[j]);
+                if (i > 0) distant += @intFromBool(data[j] < data[j - step]);
+            }
+            return adjacent <= 8 and distant <= 10;
         }
 
         fn probeOrderedDisplaced(data: []const T) ?usize {
