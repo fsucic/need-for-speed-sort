@@ -20,6 +20,7 @@ CORE_FILES = [
     "config.zig",
     "keys.zig",
     "networks.zig",
+    "simd_qsort.zig",
     "runs.zig",
     "duplicates.zig",
     "scatter.zig",

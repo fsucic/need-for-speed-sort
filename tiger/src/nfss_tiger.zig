@@ -5,6 +5,7 @@ const keys = @import("keys.zig");
 const KeyOps = keys.KeyOps;
 const Intervals = keys.Intervals;
 const SmallSort = @import("networks.zig").SmallSort;
+const SimdQSort = @import("simd_qsort.zig").SimdQSort;
 const RunOps = @import("runs.zig").RunOps;
 const DuplicateOps = @import("duplicates.zig").DuplicateOps;
 const BlockScatter = @import("scatter.zig").BlockScatter;
@@ -21,6 +22,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
     const Ops = KeyOps(T);
     const Iv = Intervals(T);
     const Small = SmallSort(T);
+    const Simd = SimdQSort(T);
     const Runs = RunOps(T);
     const Dups = DuplicateOps(T, P.dup_large_slots, P.dup_large_max_distinct);
     const Scatter = BlockScatter(T, P.block_keys_count, P.total_buckets_max);
@@ -204,13 +206,24 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
         fn sortGeneral(data: []T, ws: *Workspace) void {
             assert(data.len > 64);
             if (data.len >= 1024 and Dups.tryCountRepeated(data, makeDupScratch(ws))) return;
+            const full_scratch = &ws.body.general.scratch.full;
+            if ((comptime Ops.is_float and Simd.avx512_enabled) and data.len <= 16_384) {
+                if (!Leaves.isHomogeneous(data)) Simd.sortWithScratch(data, full_scratch);
+                assert(!(data[data.len - 1] < data[0]));
+                return;
+            }
             if (data.len <= P.leaf_keys_max) {
                 const ex = scanExtrema(data);
                 if (ex.lo != ex.hi) {
-                    if ((comptime Ops.is_float) or data.len < 1024 or !tryPeelAndFinishLeaf(data, ex.lo, ex.hi, ws)) {
+                    if ((comptime Ops.is_float or Simd.avx512_enabled) or data.len < 1024 or !tryPeelAndFinishLeaf(data, ex.lo, ex.hi, ws)) {
                         Leaves.finishLeaf(data, ex.lo, ex.hi, makeLeafScratch(ws), true);
                     }
                 }
+                assert(!(data[data.len - 1] < data[0]));
+                return;
+            }
+            if ((comptime Simd.avx512_enabled) and data.len + Simd.guard_lanes <= full_scratch.len) {
+                if (!Leaves.isHomogeneous(data)) Simd.sortWithScratch(data, full_scratch);
                 assert(!(data[data.len - 1] < data[0]));
                 return;
             }
@@ -671,7 +684,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
             if (child_slice.len > stall_limit) {
                 if (Leaves.isHomogeneous(child_slice)) return;
                 if (parent.stagnant_passes >= P.stagnant_passes_max or sp.* >= P.work_stack_capacity) {
-                    Small.iterativeIntroSort(child_slice);
+                    Simd.sortInPlace(child_slice);
                     return;
                 }
                 const ex = scanExtrema(child_slice);
@@ -688,7 +701,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
                 return;
             }
             if (sp.* >= P.work_stack_capacity) {
-                Small.iterativeIntroSort(child_slice);
+                Simd.sortInPlace(child_slice);
                 return;
             }
             pushWork(ws, sp, .{

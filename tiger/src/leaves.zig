@@ -5,6 +5,7 @@ const keys = @import("keys.zig");
 const KeyOps = keys.KeyOps;
 const Intervals = keys.Intervals;
 const SmallSort = @import("networks.zig").SmallSort;
+const SimdQSort = @import("simd_qsort.zig").SimdQSort;
 
 /// L2->L1D zero-stack-array, compact sub-512 KiB leaf finishers (zero-alloc, zero-recursion, <= 70 lines).
 /// 1. Direct counting sort for dense narrow integer ranges (u16 counts in L1D).
@@ -23,6 +24,7 @@ pub fn LeafFinishers(
     const Ops = KeyOps(T);
     const Iv = Intervals(T);
     const Small = SmallSort(T);
+    const Simd = SimdQSort(T);
 
     comptime {
         assert(std.math.isPowerOfTwo(count_bins_max));
@@ -673,7 +675,7 @@ pub fn LeafFinishers(
 
         fn mergeOverflowRight(data: []T, placed: usize, overflow: []T) void {
             assert(overflow.len > 0 and placed + overflow.len == data.len);
-            Small.iterativeIntroSort(overflow);
+            Simd.sortInPlace(overflow);
             var a: usize = placed;
             var b: usize = overflow.len;
             var dst: usize = data.len;
@@ -929,7 +931,7 @@ pub fn LeafFinishers(
             assert(distinct >= 1 and distinct <= data.len);
             const u_buf: []U = @as([*]U, @ptrCast(data.ptr))[0..distinct];
             for (occupied, 0..) |slot, i| u_buf[i] = keys_t[slot];
-            SmallSort(U).iterativeIntroSort(u_buf);
+            SimdQSort(U).sortInPlace(u_buf);
             var out_end: usize = data.len;
             var i: usize = distinct;
             while (i > 0) {
@@ -946,8 +948,14 @@ pub fn LeafFinishers(
         }
 
         /// Main zero-recursion, zero-stack-frame L2->L1D leaf finisher (uses `ls.leaf_stack`).
+        /// On AVX-512F CPUs, finishes leaves directly via register-form `vpcompress` SimdQSort after O(1)
+        /// counting/dup fast paths (immune to fractal skew, Zipfian repeats, and float spikes).
         pub fn finishLeaf(data: []T, low: T, high: T, ls: LeafScratch, allow_placement: bool) void {
             assert(data.len <= ls.leaf_items.len and data.len <= std.math.maxInt(u16));
+            if (comptime Simd.avx512_enabled) {
+                finishLeafAvx512(data, low, high, ls, allow_placement);
+                return;
+            }
             const stack = ls.leaf_stack;
             var sp: usize = 1;
             stack[0] = .{ .start = 0, .len = @intCast(data.len), .lo = low, .hi = high, .stagnant = 0, .passes = 0 };
@@ -987,12 +995,31 @@ pub fn LeafFinishers(
                     continue;
                 }
                 if (f.stagnant >= 2 or f.passes >= 12) {
-                    Small.iterativeIntroSort(sl);
+                    Simd.sortInPlace(sl);
                     continue;
                 }
                 splitAndFinishLeaf(f_start, sl, cur_lo, cur_hi, f.stagnant, f.passes, ls, stack, &sp);
             }
             assert(sp == 0);
+        }
+
+        fn finishLeafAvx512(data: []T, low: T, high: T, ls: LeafScratch, allow_placement: bool) void {
+            assert(data.len <= ls.leaf_items.len and ls.items.len >= data.len + Simd.guard_lanes);
+            if (data.len <= Simd.base_limit) {
+                Small.sortSmallFast(data);
+                return;
+            }
+            if ((low == high and ((comptime !Ops.is_float) or isHomogeneous(data))) or isHomogeneous(data)) return;
+            if (trySingletonCount(data, low, high, ls)) return;
+            if (data.len >= 4096 and tryDigitLsdLeaf(data, low, high, ls)) return;
+            if (data.len >= 256) {
+                const rep = probeLeafRepeats(data, ls);
+                if (rep >= 6 and tryLeafDupCountFromRepeats(data, rep, ls)) return;
+            }
+            const place_min_len: usize = if (comptime @sizeOf(T) == 4) 32_768 else 16_384;
+            if (data.len > place_min_len and allow_placement and tryPlacementLeaf(data, low, high, ls) == .sorted) return;
+            Simd.sortWithScratch(data, ls.items);
+            assert(!(data[data.len - 1] < data[0]));
         }
 
         inline fn tryFastLeafFinishers(sl: []T, lo: T, hi: T, ls: LeafScratch, allow_placement: bool) bool {
@@ -1050,7 +1077,7 @@ pub fn LeafFinishers(
                     if (sub.len <= 64) {
                         Small.sortSmall(sub);
                     } else if (!isHomogeneous(sub)) {
-                        Small.iterativeIntroSort(sub);
+                        Simd.sortInPlace(sub);
                     }
                 }
                 carryCopyBack(tmp, sl);
@@ -1121,7 +1148,7 @@ pub fn LeafFinishers(
                     const ex = scanMinMax(sl[s..e]);
                     if (ex.lo == ex.hi) continue;
                     if (stagnant >= 1 or sp.* >= stack.len) {
-                        Small.iterativeIntroSort(sl[s..e]);
+                        Simd.sortInPlace(sl[s..e]);
                     } else {
                         stack[sp.*] = .{ .start = @intCast(base + s), .len = @intCast(len), .lo = ex.lo, .hi = ex.hi, .stagnant = stagnant + 1, .passes = passes + 1 };
                         sp.* += 1;
