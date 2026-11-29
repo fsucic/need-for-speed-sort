@@ -3,5 +3,4 @@ tiger/zig-out/
 tiger/.zig-cache/
 tiger/libnfss_tiger*.a
 tiger/nfss_tiger*.o
-bench/build/
 .DS_Store

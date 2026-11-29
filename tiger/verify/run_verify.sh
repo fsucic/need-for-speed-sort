@@ -2,15 +2,27 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-VERIFY_DIR="$ROOT/tiger/verify"
+TIGER_DIR="$ROOT/tiger"
+VERIFY_DIR="$TIGER_DIR/verify"
+
+if command -v zig >/dev/null 2>&1; then
+  ZIG=(zig)
+elif command -v mise >/dev/null 2>&1; then
+  ZIG=(mise exec -- zig)
+else
+  echo "ERROR: zig not found on PATH (and mise is unavailable)" >&2
+  exit 1
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=== 1. Build ReleaseSafe libnfss_tiger_safe.a & generate real execution traces ==="
 cd "$ROOT"
-mise exec -- zig build-obj tiger/src/nfss_tiger.zig -O ReleaseSafe -mcpu=native -target aarch64-macos.15.0 -femit-bin=tiger/nfss_tiger_safe.o
-/usr/bin/libtool -static -o tiger/libnfss_tiger_safe.a tiger/nfss_tiger_safe.o
-mise exec -- zig build-exe tiger/src/conform_traces.zig tiger/libnfss_tiger_safe.a -O ReleaseSafe -mcpu=native -lc -femit-bin=tiger/verify/conform_traces
-./tiger/verify/conform_traces
-rm -f tiger/verify/conform_traces
+"${ZIG[@]}" build-obj "$TIGER_DIR/src/nfss_tiger.zig" -O ReleaseSafe -mcpu=native -femit-bin="$TMP_DIR/nfss_tiger_safe.o"
+ar rcs "$TMP_DIR/libnfss_tiger_safe.a" "$TMP_DIR/nfss_tiger_safe.o"
+"${ZIG[@]}" build-exe "$TIGER_DIR/src/conform_traces.zig" "$TMP_DIR/libnfss_tiger_safe.a" -O ReleaseSafe -mcpu=native -lc -femit-bin="$TMP_DIR/conform_traces"
+"$TMP_DIR/conform_traces"
 
 cd "$VERIFY_DIR"
 
@@ -40,11 +52,11 @@ echo ""
 echo "=== 4. Real-Code Trace Conformance (everystate conform) ==="
 echo "--- TlsWorkspaceCanary: real mixed-type C ABI trace (expect exit 0) ---"
 npx -y everystate conform -trace traces/tls_ok.jsonl TlsWorkspaceCanary.tla
-echo "--- TlsWorkspaceCanary: negative v8 broken trace vs v9 spec (expect exit 20) ---"
+echo "--- TlsWorkspaceCanary: negative v8 broken trace vs valid spec (expect exit 20) ---"
 set +e
 npx -y everystate conform -trace traces/tls_broken_v8.jsonl TlsWorkspaceCanary.tla
 rc=$?; set -e; [ "$rc" -eq 20 ] || { echo "Expected exit 20, got $rc"; exit 1; }
-echo "--- TlsWorkspaceCanary: negative v8 broken trace vs broken v8 spec (expect exit 12) ---"
+echo "--- TlsWorkspaceCanary: negative v8 broken trace vs broken spec (expect exit 12) ---"
 set +e
 npx -y everystate conform -trace traces/tls_broken_v8.jsonl -config TlsWorkspaceCanaryBroken.cfg TlsWorkspaceCanary.tla
 rc=$?; set -e; [ "$rc" -eq 12 ] || { echo "Expected exit 12, got $rc"; exit 1; }

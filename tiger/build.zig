@@ -28,8 +28,8 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&install_lib.step);
     b.getInstallStep().dependOn(&install_hdr.step);
 
-    // Optional step to also drop `tiger/libnfss_tiger.a` where `bench/CMakeLists.txt` looks by default.
-    const install_bench = b.step("bench-lib", "Copy libnfss_tiger.a into tiger/ for bench/CMakeLists.txt");
+    // Optional step to also copy `libnfss_tiger.a` into `tiger/` for direct linking.
+    const install_bench = b.step("bench-lib", "Copy libnfss_tiger.a into tiger/ for direct C/C++ linking");
     const update_local = b.addUpdateSourceFiles();
     update_local.addCopyFileToSource(archive, "libnfss_tiger.a");
     install_bench.dependOn(&update_local.step);

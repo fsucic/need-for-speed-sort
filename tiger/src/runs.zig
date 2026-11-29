@@ -956,7 +956,7 @@ pub fn RunOps(comptime T: type) type {
         }
 
         /// Bounded-scratch near-sorted handler keeping full 512 KiB `scratch` for large split chunks
-        /// while using Driftsort/Glidesort zero-copy inline sorting (`arXiv:2506.08261`) inside the
+        /// while using Driftsort/Glidesort-style zero-copy inline sorting inside the
         /// disjoint `[inline_base .. inline_base + inline_cap)` slice whenever displaced keys fit!
         pub fn tryNearlySortedSplit(
             data: []T,
