@@ -61,6 +61,20 @@ pub fn build(b: *std.Build) void {
         .root_module = fuzz_mod,
     });
     const run_fuzz = b.addRunArtifact(fuzz_exe);
-    const fuzz_step = b.step("fuzz", "Run 75K-case ReleaseSafe deterministic VOPR fuzzer");
+    const fuzz_step = b.step("fuzz", "Run 78K-case 16-pattern ReleaseSafe deterministic VOPR fuzzer");
     fuzz_step.dependOn(&run_fuzz.step);
+
+    // Native Zig 0.16 coverage-guided fuzzer (`zig build fuzz-cov --fuzz=100K`).
+    const fuzz_cov_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_fuzz_cov.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
+    const fuzz_cov_test = b.addTest(.{
+        .name = "test_fuzz_cov",
+        .root_module = fuzz_cov_mod,
+    });
+    const run_fuzz_cov = b.addRunArtifact(fuzz_cov_test);
+    const fuzz_cov_step = b.step("fuzz-cov", "Run coverage-guided Zig fuzzer (pass --fuzz=100K)");
+    fuzz_cov_step.dependOn(&run_fuzz_cov.step);
 }
