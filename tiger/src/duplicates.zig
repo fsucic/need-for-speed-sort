@@ -2,44 +2,34 @@ const std = @import("std");
 const assert = std.debug.assert;
 const keys = @import("keys.zig");
 const KeyOps = keys.KeyOps;
-const SmallSort = @import("networks.zig").SmallSort;
+const SimdQSort = @import("simd_qsort.zig").SimdQSort;
 
-/// Zero-stack, workspace-backed open-addressed hash-counting sort with 1-check pre-seeded hot path.
-/// - Dynamic power-of-two table sizing (`256 .. 32,768` slots) based on O(S) collision sampling.
-/// - Compact `u32` counts (handles arrays up to 4.29B keys in <= 448 KiB scratch).
-/// - Strict 32-probe cap per key guarantees O(n) worst-case with `data` untouched on bailout.
-pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sorted_keys: u32) type {
+/// Workspace-backed open-addressed hash-counting sort (unified across `u32` large arrays and `u16` L1D leaves).
+/// - 1-compare pre-seeded counting loop with strict 32-probe cap (O(n) worst case, `data` untouched on bailout).
+/// - Sorts distinct keys contiguously in `data[0..distinct]` via `SimdQSort(U)` and expands backwards in place.
+pub fn DuplicateOps(comptime T: type) type {
     const Ops = KeyOps(T);
     const U = Ops.Unsigned;
 
-    comptime {
-        assert(std.math.isPowerOfTwo(max_slots));
-        assert(max_slots >= 2048);
-        assert(max_sorted_keys * 2 <= max_slots);
-    }
-
     return struct {
-        pub const DupScratch = struct {
-            keys_table: *[max_slots]U,
-            counts_table: *[max_slots]u32,
-            occupied_slots: *[max_sorted_keys]u32,
-        };
-
         inline fn hash64(u: U) u64 {
             const h: u64 = @intCast(u);
             return (h ^ (h >> 33)) *% 0x9E37_79B9_7F4A_7C15;
         }
 
-        /// Fast O(S) strided collision sampler backed by workspace scratch (0 stack arrays!).
-        fn sampleRepeats(comptime samples: u32, data: []const T, ds: DupScratch) u32 {
-            comptime assert(std.math.isPowerOfTwo(samples) and samples * 2 <= max_slots);
+        /// O(S) strided repeat density probe backed by caller scratch (`keys_buf` / `counts_buf`).
+        pub fn probeRepeats(
+            comptime C: type,
+            comptime samples: u32,
+            data: []const T,
+            keys_buf: [*]U,
+            counts_buf: [*]C,
+        ) u32 {
+            comptime assert(std.math.isPowerOfTwo(samples) and (C == u16 or C == u32));
             assert(data.len >= samples);
             const table_n: u32 = samples * 2;
             const shift: u6 = comptime @intCast(64 - @as(u32, std.math.log2_int(u32, table_n)));
-            const s_keys = ds.keys_table[0..table_n];
-            const s_occ = ds.counts_table[0..table_n];
-            @memset(s_occ, 0);
-
+            @memset(counts_buf[0..table_n], 0);
             const stride = data.len / samples;
             var rng: u32 = 42;
             var repeats: u32 = 0;
@@ -47,116 +37,145 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
                 const idx = if (comptime samples <= 64) i * stride else i * stride + keys.jitteredOffset(&rng, stride);
                 const u = Ops.toSortable(data[idx]);
                 const slot: usize = @intCast(hash64(u) >> shift);
-                repeats += @intFromBool(s_occ[slot] != 0 and s_keys[slot] == u);
-                s_keys[slot] = u;
-                s_occ[slot] = 1;
+                repeats += @intFromBool(counts_buf[slot] != 0 and keys_buf[slot] == u);
+                keys_buf[slot] = u;
+                counts_buf[slot] = 1;
             }
             assert(repeats < samples);
             return repeats;
         }
 
-        /// Adaptive low-cardinality fast path: samples repeat density, picks tight L1/L2 table width,
-        /// counts with a 1-compare pre-seeded loop, sorts unique keys contiguously in `data[0..distinct]`
-        /// via BlockQuicksort + SIMD leaves, and expands backwards with zero extra RAM!
-        pub fn tryCountRepeated(data: []T, ds: DupScratch) bool {
+        /// Adaptive large-array low-cardinality fast path (`u32` counts, up to 16K distinct keys).
+        pub fn trySortLarge(data: []T, keys_buf: []U, counts_buf: []u32, occupied_buf: []u32) bool {
             assert(data.len >= 64);
+            assert(keys_buf.len == counts_buf.len);
+            assert(std.math.isPowerOfTwo(keys_buf.len));
             if (data.len < 1024 or data.len > std.math.maxInt(u32)) return false;
             const sample_size: u64 = if (data.len < 32_768) 64 else if (data.len < 131_072) 256 else 512;
             const repeats: u64 = if (sample_size == 64)
-                sampleRepeats(64, data, ds)
+                probeRepeats(u32, 64, data, keys_buf.ptr, counts_buf.ptr)
             else if (sample_size == 256)
-                sampleRepeats(256, data, ds)
+                probeRepeats(u32, 256, data, keys_buf.ptr, counts_buf.ptr)
             else
-                sampleRepeats(512, data, ds);
+                probeRepeats(u32, 512, data, keys_buf.ptr, counts_buf.ptr);
 
+            const max_slots: u32 = @intCast(keys_buf.len);
+            const max_sorted: u32 = @intCast(occupied_buf.len);
             if (repeats < 4 or data.len < (sample_size * sample_size * 2) / repeats) return false;
-            if (sample_size * sample_size > repeats * @as(u64, max_sorted_keys) * 4) return false;
+            if (sample_size * sample_size > repeats * @as(u64, max_sorted) * 4) return false;
+
             const est_slots: u64 = (8 * sample_size * sample_size) / repeats;
             const raw_bits: u32 = if (est_slots == 0) 8 else @intCast(64 - @as(u32, @clz(est_slots)));
-            const max_bits: u32 = comptime @intCast(std.math.log2_int(u32, max_slots));
+            const max_bits: u32 = @intCast(std.math.log2_int(u32, max_slots));
             const bits: u5 = @intCast(@min(@max(raw_bits, 8), max_bits));
             const bins: u32 = @as(u32, 1) << bits;
-            const max_dist: u32 = @min(bins / 2, max_sorted_keys);
-            assert(bins >= 256 and bins <= max_slots);
-            assert(max_dist >= 128 and max_dist <= max_sorted_keys);
-            return runPreseededCount(data, bins, bits, max_dist, ds);
+            const max_dist: u32 = @min(bins / 2, max_sorted);
+            assert(bins >= 256);
+            assert(bins <= max_slots);
+            assert(max_dist <= max_sorted);
+            return runPreseededCount(u32, data, bins, bits, max_dist, keys_buf.ptr, counts_buf.ptr, occupied_buf.ptr);
         }
 
-        /// Fixed-size entry point preserved for adversarial collision-cluster unit tests.
-        pub fn tryLowCardinalitySort(
-            comptime slots_count: u32,
-            comptime max_distinct: u32,
+        /// L1D-hot leaf duplicate counter (`u16` counts, `<= 4096` slots / `<= 2048` distinct keys).
+        pub fn trySortLeaf(data: []T, repeats: u32, keys_buf: [*]U, counts_buf: [*]u16, occupied_buf: [*]u16) bool {
+            assert(data.len >= 256);
+            assert(data.len <= std.math.maxInt(u16));
+            if (repeats < 6) return false;
+            const est_slots: u32 = (3 * 64 * 63) / repeats;
+            const raw_bits: u32 = if (est_slots == 0) 8 else @intCast(32 - @as(u32, @clz(est_slots)));
+            const bits: u5 = @intCast(@min(@max(raw_bits, 8), 12));
+            const bins: u32 = @as(u32, 1) << bits;
+            if (bins > data.len * 2) return false;
+            assert(bins >= 256);
+            assert(bins <= 4096);
+            return runPreseededCount(u16, data, bins, bits, bins / 2, keys_buf, counts_buf, occupied_buf);
+        }
+
+        /// Direct fixed-size table entry point for adversarial collision-cluster verification.
+        pub fn tryFixedTable(
+            comptime C: type,
             data: []T,
-            ds: DupScratch,
+            bins: u32,
+            max_distinct: u32,
+            keys_buf: [*]U,
+            counts_buf: [*]C,
+            occupied_buf: [*]C,
         ) bool {
-            comptime {
-                assert(std.math.isPowerOfTwo(slots_count) and slots_count <= max_slots);
-                assert(max_distinct <= max_sorted_keys and max_distinct * 2 <= slots_count);
-            }
-            assert(data.len >= 64 and data.len <= std.math.maxInt(u32));
-            const bits: u5 = comptime @intCast(std.math.log2_int(u32, slots_count));
-            return runPreseededCount(data, slots_count, bits, max_distinct, ds);
+            comptime assert(C == u16 or C == u32);
+            assert(std.math.isPowerOfTwo(bins));
+            assert(bins >= 256);
+            assert(max_distinct * 2 <= bins);
+            const bits: u5 = @intCast(std.math.log2_int(u32, bins));
+            return runPreseededCount(C, data, bins, bits, max_distinct, keys_buf, counts_buf, occupied_buf);
         }
 
         fn runPreseededCount(
+            comptime C: type,
             data: []T,
             bins: u32,
             bits: u5,
             max_distinct: u32,
-            ds: DupScratch,
+            keys_t: [*]U,
+            counts_t: [*]C,
+            occupied: [*]C,
         ) bool {
-            assert(bins >= 256 and bins <= max_slots and max_distinct <= max_sorted_keys);
-            const keys_t: [*]U = ds.keys_table;
-            const counts_t: [*]u32 = ds.counts_table;
-            const occupied: [*]u32 = ds.occupied_slots;
+            assert(bins >= 256);
+            assert(max_distinct >= 1);
+            assert(data.len <= std.math.maxInt(C));
             const first_u = Ops.toSortable(data[0]);
             @memset(keys_t[0..bins], first_u);
             @memset(counts_t[0..bins], 0);
-
             const shift: u6 = @intCast(64 - @as(u32, bits));
             const mask: u32 = bins - 1;
-            const first_h: u32 = @intCast(hash64(first_u) >> shift);
-            occupied[0] = first_h;
+            occupied[0] = @intCast(hash64(first_u) >> shift);
             var distinct: u32 = 1;
-
-            const ok = countPreseededLoop(data.ptr, data.len, keys_t, counts_t, occupied, shift, mask, max_distinct, &distinct);
-            if (!ok) return false;
-            assert(distinct >= 1 and distinct <= max_distinct);
-            emitSortedOccupied(data, keys_t, counts_t, occupied[0..distinct], shift, mask);
+            if (!countPreseededLoop(C, data.ptr, data.len, keys_t, counts_t, occupied, shift, mask, max_distinct, &distinct)) {
+                return false;
+            }
+            assert(distinct >= 1);
+            assert(distinct <= max_distinct);
+            emitSortedOccupied(C, data, keys_t, counts_t, occupied[0..distinct], shift, mask);
             assert(!(data[data.len - 1] < data[0]));
             return true;
         }
 
         fn countPreseededLoop(
+            comptime C: type,
             noalias src: [*]const T,
             n: usize,
             noalias keys_t: [*]U,
-            noalias counts_t: [*]u32,
-            noalias occupied: [*]u32,
+            noalias counts_t: [*]C,
+            noalias occupied: [*]C,
             shift: u6,
             mask: u32,
             max_distinct: u32,
             distinct: *u32,
         ) bool {
-            assert(n >= 1 and distinct.* == 1);
+            assert(n >= 1);
+            assert(distinct.* == 1);
+            const bail_i: usize = if (comptime C == u16) 2047 else 8191;
+            const bail_min_n: usize = if (comptime C == u16) 4096 else 32_768;
+            const bail_dist: u32 = if (comptime C == u16) 1792 else 7168;
             for (0..n) |i| {
                 const u = Ops.toSortable(src[i]);
                 var h: u32 = @intCast(hash64(u) >> shift);
                 if (keys_t[h] != u) {
                     @branchHint(.unlikely);
-                    h = probeOrInsert(keys_t, counts_t, occupied, mask, max_distinct, distinct, h, u) orelse return false;
+                    h = probeOrInsert(C, keys_t, counts_t, occupied, mask, max_distinct, distinct, h, u) orelse return false;
                 }
                 counts_t[h] += 1;
-                if (i == 8191 and n >= 32_768 and distinct.* > 7168) return false;
+                if (i == bail_i and n >= bail_min_n and distinct.* > bail_dist) return false;
             }
-            assert(distinct.* >= 1 and distinct.* <= max_distinct);
+            assert(distinct.* >= 1);
+            assert(distinct.* <= max_distinct);
             return true;
         }
 
         fn probeOrInsert(
+            comptime C: type,
             keys_t: [*]U,
-            counts_t: [*]u32,
-            occupied: [*]u32,
+            counts_t: [*]C,
+            occupied: [*]C,
             mask: u32,
             max_distinct: u32,
             distinct: *u32,
@@ -174,7 +193,7 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
             }
             if (counts_t[h] == 0) {
                 if (distinct.* == max_distinct) return null;
-                occupied[distinct.*] = h;
+                occupied[distinct.*] = @intCast(h);
                 distinct.* += 1;
                 keys_t[h] = u;
             }
@@ -182,22 +201,23 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
             return h;
         }
 
-        /// Contiguous gather -> BlockQuicksort + SIMD small-sort on `data[0..distinct]` (eliminates
-        /// random L2 indirect-load misses!) -> backwards count lookup & `@memset` expansion.
         fn emitSortedOccupied(
+            comptime C: type,
             data: []T,
             keys_t: [*]const U,
-            counts_t: [*]const u32,
-            occupied: []const u32,
+            counts_t: [*]const C,
+            occupied: []const C,
             shift: u6,
             mask: u32,
         ) void {
-            comptime assert(@sizeOf(U) == @sizeOf(T) and @alignOf(U) == @alignOf(T));
+            comptime assert(@sizeOf(U) == @sizeOf(T));
+            comptime assert(@alignOf(U) == @alignOf(T));
             const distinct = occupied.len;
-            assert(distinct >= 1 and distinct <= max_sorted_keys and distinct <= data.len);
+            assert(distinct >= 1);
+            assert(distinct <= data.len);
             const u_buf: []U = @as([*]U, @ptrCast(data.ptr))[0..distinct];
             for (occupied, 0..) |slot, i| u_buf[i] = keys_t[slot];
-            sortDistinctContiguous(u_buf);
+            SimdQSort(U).sortInPlace(u_buf);
             var out_end: usize = data.len;
             var i: usize = distinct;
             while (i > 0) {
@@ -206,110 +226,13 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
                 var h: u32 = @intCast(hash64(u) >> shift);
                 while (keys_t[h] != u) : (h = (h + 1) & mask) {}
                 const c: usize = counts_t[h];
-                assert(c >= 1 and out_end >= c and out_end - c >= i);
+                assert(c >= 1);
+                assert(out_end >= c);
+                assert(out_end - c >= i);
                 out_end -= c;
                 @memset(data[out_end .. out_end + c], Ops.fromSortable(u));
             }
             assert(out_end == 0);
-        }
-
-        /// Zero-recursion iterative BlockQuicksort + SIMD bitonic small-sort on contiguous unique `U` keys.
-        fn sortDistinctContiguous(keys_slice: []U) void {
-            const SmallU = SmallSort(U);
-            assert(keys_slice.len >= 1);
-            if (keys_slice.len <= 64) {
-                SmallU.sortSmall(keys_slice);
-                return;
-            }
-            const Frame = struct { lo: usize, hi: usize, depth: u8 };
-            var stack: [48]Frame = undefined;
-            var sp: usize = 1;
-            const max_depth: u8 = @intCast(2 * (64 - @clz(keys_slice.len)));
-            stack[0] = .{ .lo = 0, .hi = keys_slice.len, .depth = max_depth };
-            while (sp > 0) {
-                sp -= 1;
-                const f = stack[sp];
-                const slice = keys_slice[f.lo..f.hi];
-                if (slice.len <= 64) {
-                    SmallU.sortSmall(slice);
-                    continue;
-                }
-                if (f.depth == 0 or sp + 2 > stack.len) {
-                    SmallU.heapSort(slice);
-                    continue;
-                }
-                const mid = partitionDistinctBlock(slice);
-                const next_d = f.depth - 1;
-                if (mid >= slice.len - mid) {
-                    stack[sp] = .{ .lo = f.lo, .hi = f.lo + mid, .depth = next_d };
-                    stack[sp + 1] = .{ .lo = f.lo + mid, .hi = f.hi, .depth = next_d };
-                } else {
-                    stack[sp] = .{ .lo = f.lo + mid, .hi = f.hi, .depth = next_d };
-                    stack[sp + 1] = .{ .lo = f.lo, .hi = f.lo + mid, .depth = next_d };
-                }
-                sp += 2;
-            }
-            assert(keys_slice[0] <= keys_slice[keys_slice.len - 1]);
-        }
-
-        fn partitionDistinctBlock(slice: []U) usize {
-            assert(slice.len >= 65);
-            const a = slice[0];
-            const b = slice[slice.len / 2];
-            const c = slice[slice.len - 1];
-            const pivot = if (a < b) (if (b < c) b else if (a < c) c else a) else (if (a < c) a else if (b < c) c else b);
-            const B: usize = 64;
-            var off_l: [B]u8 = undefined;
-            var off_r: [B]u8 = undefined;
-            var l: usize = 0;
-            var r: usize = slice.len;
-            var start_l: usize = 0;
-            var num_l: usize = 0;
-            var start_r: usize = 0;
-            var num_r: usize = 0;
-            while (r - l >= 2 * B) {
-                if (num_l == 0) {
-                    start_l = 0;
-                    for (0..B) |k| {
-                        off_l[num_l] = @intCast(k);
-                        num_l += @intFromBool(!(slice[l + k] < pivot));
-                    }
-                    if (num_l == 0) { l += B; continue; }
-                }
-                if (num_r == 0) {
-                    start_r = 0;
-                    const rb = r - B;
-                    for (0..B) |k| {
-                        off_r[num_r] = @intCast(k);
-                        num_r += @intFromBool(slice[rb + k] < pivot);
-                    }
-                    if (num_r == 0) { r -= B; continue; }
-                }
-                const swaps = @min(num_l, num_r);
-                const rb = r - B;
-                for (0..swaps) |t| {
-                    const il = l + off_l[start_l + t];
-                    const ir = rb + off_r[start_r + t];
-                    const tmp = slice[il];
-                    slice[il] = slice[ir];
-                    slice[ir] = tmp;
-                }
-                num_l -= swaps; num_r -= swaps; start_l += swaps; start_r += swaps;
-                if (num_l == 0) l += B;
-                if (num_r == 0) r -= B;
-            }
-            var i: usize = l;
-            var j: usize = r;
-            while (true) {
-                while (i < j and slice[i] < pivot) : (i += 1) {}
-                while (j > i and !(slice[j - 1] < pivot)) : (j -= 1) {}
-                if (i >= j) break;
-                j -= 1;
-                const tmp = slice[i]; slice[i] = slice[j]; slice[j] = tmp;
-                i += 1;
-            }
-            assert(i >= 1 and i < slice.len);
-            return i;
         }
     };
 }

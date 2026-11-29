@@ -1,7 +1,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const keys = @import("keys.zig");
-const scatter = @import("scatter.zig");
+const nfss = @import("nfss_tiger");
+const keys = nfss.internals.key_ops;
+const scatter = nfss.internals.scatter;
+
+comptime {
+    _ = nfss;
+}
 
 extern fn nfss_tiger_init_thread() callconv(.c) void;
 extern fn nfss_tiger_sort_u64(ptr: ?[*]u64, len: usize) callconv(.c) void;
@@ -14,12 +19,12 @@ extern fn nfss_tiger_sort_f64(ptr: ?[*]f64, len: usize) callconv(.c) void;
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, "tiger/verify/traces");
+    try cwd.createDirPath(io, "verify/traces");
 
     try recordRealTlsTraces(io, cwd);
     try recordRealBlockScatterTrace(io, cwd);
     try recordCookKimAndWorkStackTraces(io, cwd);
-    std.debug.print("Generated conformance traces in tiger/verify/traces/\n", .{});
+    std.debug.print("Generated conformance traces in verify/traces/\n", .{});
 }
 
 fn writeText(io: std.Io, cwd: std.Io.Dir, path: []const u8, content: []const u8) !void {
@@ -54,7 +59,7 @@ fn recordRealTlsTraces(io: std.Io, cwd: std.Io.Dir) !void {
         \\{"action":"EndSort","state":{"mem_layout":"tag64","tls_tag":1,"active_type":"none","abort_hit":false}}
         \\
     ;
-    try writeText(io, cwd, "tiger/verify/traces/tls_ok.jsonl", ok_trace);
+    try writeText(io, cwd, "verify/traces/tls_ok.jsonl", ok_trace);
 
     const broken_v8_trace =
         \\{"state":{"mem_layout":"uninit","tls_ready":false,"active_type":"none","calls":0,"abort_hit":false}}
@@ -62,7 +67,7 @@ fn recordRealTlsTraces(io: std.Io, cwd: std.Io.Dir) !void {
         \\{"action":"BeginSort","params":["u32"],"state":{"mem_layout":"tag64","tls_ready":true,"active_type":"none","calls":2,"abort_hit":true}}
         \\
     ;
-    try writeText(io, cwd, "tiger/verify/traces/tls_broken_v8.jsonl", broken_v8_trace);
+    try writeText(io, cwd, "verify/traces/tls_broken_v8.jsonl", broken_v8_trace);
 }
 
 fn recordRealBlockScatterTrace(io: std.Io, cwd: std.Io.Dir) !void {
@@ -131,7 +136,7 @@ fn recordRealBlockScatterTrace(io: std.Io, cwd: std.Io.Dir) !void {
     @memcpy(buf[pos .. pos + suffix.len], suffix);
     pos += suffix.len;
 
-    try writeText(io, cwd, "tiger/verify/traces/scatter_real_overflow_ok.jsonl", buf[0..pos]);
+    try writeText(io, cwd, "verify/traces/scatter_real_overflow_ok.jsonl", buf[0..pos]);
 }
 
 fn recordCookKimAndWorkStackTraces(io: std.Io, cwd: std.Io.Dir) !void {
@@ -145,7 +150,7 @@ fn recordCookKimAndWorkStackTraces(io: std.Io, cwd: std.Io.Dir) !void {
         \\{"action":"UnwindStep","state":{"phase":"bailed","data":[2,2,3,1,1,1,1]}}
         \\
     ;
-    try writeText(io, cwd, "tiger/verify/traces/cookkim_bailout_ok.jsonl", cookkim_ok);
+    try writeText(io, cwd, "verify/traces/cookkim_bailout_ok.jsonl", cookkim_ok);
 
     const cookkim_bad =
         \\{"state":{"orig":[2,3,2,1,1,1,1],"data":[2,3,2,1,1,1,1],"kept_len":1,"disp_len":0,"r":2,"phase":"scan"}}
@@ -157,7 +162,7 @@ fn recordCookKimAndWorkStackTraces(io: std.Io, cwd: std.Io.Dir) !void {
         \\{"action":"UnwindStep","state":{"phase":"bailed","data":[2,2,2,1,1,1,1]}}
         \\
     ;
-    try writeText(io, cwd, "tiger/verify/traces/cookkim_lost_key.jsonl", cookkim_bad);
+    try writeText(io, cwd, "verify/traces/cookkim_lost_key.jsonl", cookkim_bad);
 
     const workstack_ok =
         \\{"state":{"stack":[{"start":1,"len":10,"stagnant":0}],"sorted":[],"phase":"draining"}}
@@ -169,5 +174,5 @@ fn recordCookKimAndWorkStackTraces(io: std.Io, cwd: std.Io.Dir) !void {
         \\{"action":"PartitionStagnant","state":{"stack":[],"sorted":[1,2,3,4,5,6,7,8,9,10],"phase":"done"}}
         \\
     ;
-    try writeText(io, cwd, "tiger/verify/traces/workstack_ok.jsonl", workstack_ok);
+    try writeText(io, cwd, "verify/traces/workstack_ok.jsonl", workstack_ok);
 }

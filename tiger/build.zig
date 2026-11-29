@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
         .pic = true,
     });
 
-    // Emit object file + archive via `ar rcs` for clean macOS & Linux static-archive compatibility,
+    // Emit object + archive via `ar rcs` for clean macOS & Linux static-archive compatibility,
     // installing `zig-out/lib/libnfss_tiger.a` and `zig-out/include/nfss_tiger.h`.
     const obj = b.addObject(.{
         .name = "nfss_tiger",
@@ -23,58 +23,68 @@ pub fn build(b: *std.Build) void {
     const archive = ar.addOutputFileArg("libnfss_tiger.a");
     ar.addFileArg(obj.getEmittedBin());
 
-    const install_lib = b.addInstallFileWithDir(archive, .lib, "libnfss_tiger.a");
-    const install_hdr = b.addInstallHeaderFile(b.path("nfss_tiger.h"), "nfss_tiger.h");
-    b.getInstallStep().dependOn(&install_lib.step);
-    b.getInstallStep().dependOn(&install_hdr.step);
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(archive, .lib, "libnfss_tiger.a").step);
+    b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("include/nfss_tiger.h"), "nfss_tiger.h").step);
 
-    // Optional step to also copy `libnfss_tiger.a` into `tiger/` for direct linking.
-    const install_bench = b.step("bench-lib", "Copy libnfss_tiger.a into tiger/ for direct C/C++ linking");
-    const update_local = b.addUpdateSourceFiles();
-    update_local.addCopyFileToSource(archive, "libnfss_tiger.a");
-    install_bench.dependOn(&update_local.step);
+    // ReleaseSafe shared module for test, fuzz, and conformance targets.
+    const safe_mod = b.createModule(.{
+        .root_source_file = b.path("src/nfss_tiger.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
 
     // ReleaseSafe adversarial regression suite (`zig build test`).
-    const adv_mod = b.createModule(.{
-        .root_source_file = b.path("src/test_adversarial.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-        .link_libc = true,
-    });
     const adv_exe = b.addExecutable(.{
-        .name = "test_adversarial",
-        .root_module = adv_mod,
+        .name = "adversarial",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/adversarial.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+            .imports = &.{.{ .name = "nfss_tiger", .module = safe_mod }},
+        }),
     });
-    const run_adv = b.addRunArtifact(adv_exe);
-    const test_step = b.step("test", "Run ReleaseSafe adversarial regression suite");
-    test_step.dependOn(&run_adv.step);
+    b.step("test", "Run ReleaseSafe adversarial suite and comptime Knuth 0-1 proofs")
+        .dependOn(&b.addRunArtifact(adv_exe).step);
 
     // Deterministic VOPR simulation fuzzer (`zig build fuzz`).
-    const fuzz_mod = b.createModule(.{
-        .root_source_file = b.path("src/fuzz_vopr.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-        .link_libc = true,
-    });
     const fuzz_exe = b.addExecutable(.{
         .name = "fuzz_vopr",
-        .root_module = fuzz_mod,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/fuzz_vopr.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+            .imports = &.{.{ .name = "nfss_tiger", .module = safe_mod }},
+        }),
     });
-    const run_fuzz = b.addRunArtifact(fuzz_exe);
-    const fuzz_step = b.step("fuzz", "Run 78K-case 16-pattern ReleaseSafe deterministic VOPR fuzzer");
-    fuzz_step.dependOn(&run_fuzz.step);
+    b.step("fuzz", "Run 16-pattern ReleaseSafe deterministic VOPR fuzzer")
+        .dependOn(&b.addRunArtifact(fuzz_exe).step);
 
-    // Native Zig 0.16 coverage-guided fuzzer (`zig build fuzz-cov --fuzz=100K`).
-    const fuzz_cov_mod = b.createModule(.{
-        .root_source_file = b.path("src/test_fuzz_cov.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-    });
+    // Native Zig 0.16 coverage-guided fuzzer (`zig build fuzz-cov --fuzz=50K`).
     const fuzz_cov_test = b.addTest(.{
-        .name = "test_fuzz_cov",
-        .root_module = fuzz_cov_mod,
+        .name = "fuzz_cov",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/fuzz_cov.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "nfss_tiger", .module = safe_mod }},
+        }),
     });
-    const run_fuzz_cov = b.addRunArtifact(fuzz_cov_test);
-    const fuzz_cov_step = b.step("fuzz-cov", "Run coverage-guided Zig fuzzer (pass --fuzz=100K)");
-    fuzz_cov_step.dependOn(&run_fuzz_cov.step);
+    b.step("fuzz-cov", "Run coverage-guided Zig fuzzer (pass --fuzz=50K)")
+        .dependOn(&b.addRunArtifact(fuzz_cov_test).step);
+
+    // TLA+ real-execution trace generator (`zig build conform-traces`).
+    const conform_exe = b.addExecutable(.{
+        .name = "conform_traces",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("verify/conform_traces.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+            .imports = &.{.{ .name = "nfss_tiger", .module = safe_mod }},
+        }),
+    });
+    b.step("conform-traces", "Generate real ReleaseSafe traces for TLA+ conformance")
+        .dependOn(&b.addRunArtifact(conform_exe).step);
 }

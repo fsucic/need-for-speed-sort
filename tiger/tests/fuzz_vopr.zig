@@ -1,7 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const nfss = @import("nfss_tiger.zig");
-const KeyOps = @import("keys.zig").KeyOps;
+const nfss = @import("nfss_tiger");
+const KeyOps = nfss.internals.key_ops.KeyOps;
 const c = @cImport({
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
@@ -413,13 +413,9 @@ pub fn main() void {
         break :blk 1;
     };
     _ = c.printf("=== TigerStyle VOPR Deterministic Simulation Fuzzer (16 patterns, misaligned redzones, scale=%zu) ===\n", scale);
-    fuzzType(u64, nfss.CacheGeometry.apple_silicon, 12000 * scale, 524_320, 101, "u64 apple_silicon");
-    fuzzType(i64, nfss.CacheGeometry.apple_silicon, 12000 * scale, 524_320, 202, "i64 apple_silicon");
-    fuzzType(u32, nfss.CacheGeometry.apple_silicon, 12000 * scale, 524_320, 303, "u32 apple_silicon");
-    fuzzType(f64, nfss.CacheGeometry.apple_silicon, 12000 * scale, 524_320, 404, "f64 apple_silicon");
-    fuzzType(u64, nfss.CacheGeometry.x86_proxy, 6000 * scale, 524_320, 505, "u64 x86_proxy");
-    fuzzType(i64, nfss.CacheGeometry.x86_proxy, 6000 * scale, 524_320, 606, "i64 x86_proxy");
-    fuzzType(u32, nfss.CacheGeometry.x86_proxy, 6000 * scale, 524_320, 707, "u32 x86_proxy");
-    fuzzType(f64, nfss.CacheGeometry.x86_proxy, 6000 * scale, 524_320, 808, "f64 x86_proxy");
-    _ = c.printf("=== ALL 8 VOPR FUZZ SUITES PASSED ===\n");
+    fuzzType(u64, nfss.CacheGeometry.portable, 18000 * scale, 524_320, 101, "u64 portable");
+    fuzzType(i64, nfss.CacheGeometry.portable, 18000 * scale, 524_320, 202, "i64 portable");
+    fuzzType(u32, nfss.CacheGeometry.portable, 18000 * scale, 524_320, 303, "u32 portable");
+    fuzzType(f64, nfss.CacheGeometry.portable, 18000 * scale, 524_320, 404, "f64 portable");
+    _ = c.printf("=== ALL 4 VOPR FUZZ SUITES PASSED ===\n");
 }

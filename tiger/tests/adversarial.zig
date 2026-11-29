@@ -1,13 +1,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const nfss = @import("nfss_tiger.zig");
-const keys = @import("keys.zig");
+const nfss = @import("nfss_tiger");
+const keys = nfss.internals.key_ops;
 const KeyOps = keys.KeyOps;
 const Intervals = keys.Intervals;
-const RunOps = @import("runs.zig").RunOps;
-const DuplicateOps = @import("duplicates.zig").DuplicateOps;
-const BlockScatter = @import("scatter.zig").BlockScatter;
-const LeafFinishers = @import("leaves.zig").LeafFinishers;
+const RunOps = nfss.internals.runs.RunOps;
+const DuplicateOps = nfss.internals.duplicates.DuplicateOps;
+const BlockScatter = nfss.internals.scatter.BlockScatter;
 const c = @cImport({
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
@@ -131,7 +130,7 @@ fn testLargeLengthArithmetic() void {
 
 /// 3. Astra High #5: DuplicateOps hash collision attack (j * inv(M) mod 2^w) + probe budget bailout.
 fn testDuplicateCollisionAttack() void {
-    const S = nfss.Sorter(u64, nfss.CacheGeometry.apple_silicon);
+    const S = nfss.Sorter(u64, nfss.CacheGeometry.portable);
     const ws_raw = c.aligned_alloc(128, (@sizeOf(S.Workspace) + 127) & ~@as(usize, 127)).?;
     defer c.free(ws_raw);
     const ws: *S.Workspace = @ptrCast(@alignCast(ws_raw));
@@ -158,19 +157,15 @@ fn testDuplicateCollisionAttack() void {
 
     // Also explicitly trigger probe-budget bailout with 1024 keys all colliding AFTER XOR-shift!
     // Un-xorshift `y = x ^ (x >> 33)` -> `x = y ^ (y >> 33)` (self-inverse!).
-    const Dups = DuplicateOps(u64, 32_768, 16_384);
+    const Dups = DuplicateOps(u64);
     for (0..1024) |j| {
         const y = @as(u64, j) *% inv;
         data[j] = y ^ (y >> 33);
     }
     for (1024..n) |i| data[i] = data[1022 + (i & 1)];
     @memcpy(orig, data);
-    const ds = Dups.DupScratch{
-        .keys_table = &ws.body.general.scratch.dup.keys_table,
-        .counts_table = &ws.body.general.scratch.dup.counts_table,
-        .occupied_slots = &ws.body.general.scratch.dup.occupied_slots,
-    };
-    const did_sort = Dups.tryLowCardinalitySort(4096, 1024, data, ds);
+    const dup = &ws.state.scratch.dup;
+    const did_sort = Dups.tryFixedTable(u32, data, 4096, 1024, &dup.keys_table, &dup.counts_table, &dup.occupied_slots);
     assert(!did_sort); // Probe budget MUST abort cleanly!
     assert(std.mem.eql(u64, data, orig)); // Input MUST remain 100% untouched on bailout!
     S.sortWithWorkspace(data, ws);
@@ -201,7 +196,7 @@ fn testFloatChildBoundsEnclosure() void {
 /// 5. Astra leaf stack pressure (1,024 pending frames + 251 fallbacks), Cook-Kim both bailouts,
 ///    merge boundaries (ratios 6, 32, evens/odds with 64 scratch), & all 3 LCG sampler blind spots!
 fn testStackPressureSamplersAndRuns() void {
-    const S = nfss.Sorter(u64, nfss.CacheGeometry.apple_silicon);
+    const S = nfss.Sorter(u64, nfss.CacheGeometry.portable);
     const ws_raw = c.aligned_alloc(128, (@sizeOf(S.Workspace) + 127) & ~@as(usize, 127)).?;
     defer c.free(ws_raw);
     const ws: *S.Workspace = @ptrCast(@alignCast(ws_raw));
@@ -255,7 +250,7 @@ fn testStackPressureSamplersAndRuns() void {
         ck[idx + 1] = t;
     }
     @memcpy(&ck_orig, &ck);
-    _ = Runs.tryNearlySorted(&ck, &ws.body.general.scratch.full);
+    _ = Runs.tryCookKim(&ck, &ws.state.scratch.full);
     // Verify exact multiset preserved even on bailout, then full sort succeeds
     checkExact(u64, &ck_orig, blk: {
         S.sortWithWorkspace(&ck, ws);
@@ -315,8 +310,8 @@ fn testStackPressureSamplersAndRuns() void {
 
 /// 6. Fable's off-grid sizes (104K, 105K, 110K, 131072, 131073, 200K) + sparse sosd_dense + clustered u32.
 fn testOffGridAndFableRegressions() void {
-    const S64 = nfss.Sorter(u64, nfss.CacheGeometry.apple_silicon);
-    const S32 = nfss.Sorter(u32, nfss.CacheGeometry.apple_silicon);
+    const S64 = nfss.Sorter(u64, nfss.CacheGeometry.portable);
+    const S32 = nfss.Sorter(u32, nfss.CacheGeometry.portable);
     const ws64_raw = c.aligned_alloc(128, (@sizeOf(S64.Workspace) + 127) & ~@as(usize, 127)).?;
     const ws32_raw = c.aligned_alloc(128, (@sizeOf(S32.Workspace) + 127) & ~@as(usize, 127)).?;
     defer c.free(ws64_raw);
@@ -380,7 +375,7 @@ fn testOffGridAndFableRegressions() void {
         checkExact(u64, ou, du);
     }
     {
-        const SI64 = nfss.Sorter(i64, nfss.CacheGeometry.apple_silicon);
+        const SI64 = nfss.Sorter(i64, nfss.CacheGeometry.portable);
         const wsi_raw = c.aligned_alloc(128, (@sizeOf(SI64.Workspace) + 127) & ~@as(usize, 127)).?;
         defer c.free(wsi_raw);
         const wsi: *SI64.Workspace = @ptrCast(@alignCast(wsi_raw));
@@ -430,8 +425,8 @@ fn testOffGridAndFableRegressions() void {
 
 /// 7. Round 6 Zipfian / heavy-hitter equality-bucket + L1D leaf-dup hash-count + f64 -0.0/+0.0 duplicates.
 fn testHeavyHitterAndLeafDups() void {
-    const S64 = nfss.Sorter(u64, nfss.CacheGeometry.apple_silicon);
-    const SF64 = nfss.Sorter(f64, nfss.CacheGeometry.apple_silicon);
+    const S64 = nfss.Sorter(u64, nfss.CacheGeometry.portable);
+    const SF64 = nfss.Sorter(f64, nfss.CacheGeometry.portable);
     const ws64: *S64.Workspace = @ptrCast(@alignCast(c.aligned_alloc(128, (@sizeOf(S64.Workspace) + 127) & ~@as(usize, 127)).?));
     const wsf: *SF64.Workspace = @ptrCast(@alignCast(c.aligned_alloc(128, (@sizeOf(SF64.Workspace) + 127) & ~@as(usize, 127)).?));
     defer c.free(ws64);

@@ -36,7 +36,7 @@ FORBIDDEN_ALLOC_RE = re.compile(
     r"|\.(?:alloc|create|realloc|dupe|dupeZ|allocSentinel|alignedAlloc)\s*\()"
 )
 TAUTOLOGY_ASSERT_RE = re.compile(r"assert\s*\([^)]*<=\s*std\.math\.maxInt\s*\(\s*usize\s*\)")
-TINY_NETS = {"cmpSwap", "sort2", "sort3", "sort4", "sort5", "sort6", "sort7", "sort8", "sort16"}
+TINY_NETS = {"cmpSwap", "applyNet", "sort2", "sort3", "sort4", "sort5", "sort6", "sort7"}
 
 
 def strip_comment_and_strings(line: str) -> str:
@@ -197,7 +197,7 @@ def main():
     for f in long_funcs:
         print(f"  VIOLATION: {f['file']}:{f['start']} {f['name']} = {f['lines']} lines")
     print(f"Avg asserts (ALL {len(all_funcs):3d} fns)    : {avg_all:.2f} ({total_asserts_all} asserts; target >= 2.00)")
-    print(f"Avg asserts (ex-9 tiny nets) : {avg_non_net:.2f} ({total_asserts_non_net} asserts / {len(non_net_funcs)} fns)")
+    print(f"Avg asserts (ex-tiny nets)   : {avg_non_net:.2f} ({total_asserts_non_net} asserts / {len(non_net_funcs)} fns)")
     print(f"Tautological usize asserts   : {len(tautology_funcs)}")
     for f in tautology_funcs:
         print(f"  VIOLATION: {f['file']}:{f['start']} {f['name']} has tautological maxInt(usize) assert")

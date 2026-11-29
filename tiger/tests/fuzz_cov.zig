@@ -1,11 +1,11 @@
 const std = @import("std");
-const nfss = @import("nfss_tiger.zig");
-const KeyOps = @import("keys.zig").KeyOps;
+const nfss = @import("nfss_tiger");
+const KeyOps = nfss.internals.key_ops.KeyOps;
 
-const S64 = nfss.Sorter(u64, nfss.CacheGeometry.apple_silicon);
-const SI64 = nfss.Sorter(i64, nfss.CacheGeometry.apple_silicon);
-const S32 = nfss.Sorter(u32, nfss.CacheGeometry.apple_silicon);
-const SF64 = nfss.Sorter(f64, nfss.CacheGeometry.apple_silicon);
+const S64 = nfss.Sorter(u64, nfss.CacheGeometry.portable);
+const SI64 = nfss.Sorter(i64, nfss.CacheGeometry.portable);
+const S32 = nfss.Sorter(u32, nfss.CacheGeometry.portable);
+const SF64 = nfss.Sorter(f64, nfss.CacheGeometry.portable);
 
 const FuzzState = struct {
     ws64: S64.Workspace align(128) = .{},
