@@ -70,6 +70,7 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
                 sampleRepeats(512, data, ds);
 
             if (repeats < 4 or data.len < (sample_size * sample_size * 2) / repeats) return false;
+            if (sample_size * sample_size > repeats * @as(u64, max_sorted_keys) * 4) return false;
             const est_slots: u64 = (8 * sample_size * sample_size) / repeats;
             const raw_bits: u32 = if (est_slots == 0) 8 else @intCast(64 - @as(u32, @clz(est_slots)));
             const max_bits: u32 = comptime @intCast(std.math.log2_int(u32, max_slots));
@@ -146,6 +147,7 @@ pub fn DuplicateOps(comptime T: type, comptime max_slots: u32, comptime max_sort
                     h = probeOrInsert(keys_t, counts_t, occupied, mask, max_distinct, distinct, h, u) orelse return false;
                 }
                 counts_t[h] += 1;
+                if (i == 8191 and n >= 32_768 and distinct.* > 7168) return false;
             }
             assert(distinct.* >= 1 and distinct.* <= max_distinct);
             return true;

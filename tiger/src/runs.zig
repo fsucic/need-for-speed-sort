@@ -549,6 +549,7 @@ pub fn RunOps(comptime T: type) type {
             const n_b = (data.len - mid) / block_sz;
             const n_blks = n_a + n_b;
             if (n_a < 2 or n_b < 2 or n_blks > max_blocks) return false;
+            if (n_a > n_b * 16 or n_b > n_a * 16) return false;
 
             const rem_a = mid - n_a * block_sz;
             const rem_b = (data.len - mid) - n_b * block_sz;

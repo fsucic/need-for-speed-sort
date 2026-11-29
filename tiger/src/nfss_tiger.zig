@@ -435,9 +435,8 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
         fn startLargeSort(data: []T, sample: SampleSummary, ws: *Workspace) void {
             assert(data.len > P.leaf_keys_max);
             var sp: u32 = 0;
-            if (sample.mode_count >= 128 and sample.distinct_count >= 2 and
-                ((comptime !Ops.is_float) or sample.mode_val != 0.0))
-            {
+            const mode_min: u16 = if (data.len <= 262_144) 128 else 200;
+            if (sample.mode_count >= mode_min and sample.distinct_count >= 2) {
                 peelEqualityBucket(data, sample.mode_val, ws, &sp);
                 if (sp > 0) drainWorkStack(data, ws, &sp);
                 assert(sp == 0);
@@ -517,6 +516,7 @@ pub fn Sorter(comptime T: type, comptime geom: CacheGeometry) type {
         fn partitionAndDispatch(data: []T, item: WorkItem, ws: *Workspace, sp: *u32) void {
             const slice = data[item.start .. item.start + item.len];
             assert(slice.len > P.leaf_keys_max);
+            if (!item.sampled and slice.len <= 131_072 and Dups.tryCountRepeated(slice, makeDupScratch(ws))) return;
             if (!item.sampled and tryNonLeafDenseCount(slice, item.lo, item.hi, ws)) return;
             const fanout = chooseFanout(slice.len, item.lo, item.hi, item.sampled);
             if (item.skewed and tryPartitionCdfAndDispatch(data, item, fanout, ws, sp)) return;

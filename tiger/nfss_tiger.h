@@ -5,7 +5,7 @@
  *
  * ABI & Memory Contract:
  * - Zero recursion, zero dynamic allocation inside sort after per-thread TLS init
- *   (calling `nfss_tiger_init_thread()` warms the ~2.15 MiB thread-local workspace up front;
+ *   (calling `nfss_tiger_init_thread()` warms the ~665 KiB thread-local workspace up front;
  *   each OS thread has its own independent workspace, and same-thread re-entrancy is invalid).
  * - `len < 2` returns immediately without dereferencing `data` (safe for `nullptr`).
  * - For `len >= 2`, `data` must point to naturally aligned, writable storage of `len` elements.
