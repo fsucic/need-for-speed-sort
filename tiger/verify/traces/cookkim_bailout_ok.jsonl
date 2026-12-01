@@ -1,0 +1,7 @@
+{"state":{"orig":[2,3,2,1,1,1,1],"data":[2,3,2,1,1,1,1],"kept_len":1,"disp_len":0,"r":2,"phase":"scan"}}
+{"action":"ScanStep","state":{"kept_len":2,"disp_len":0,"r":3,"phase":"scan"}}
+{"action":"ScanStep","state":{"kept_len":2,"disp_len":1,"r":4,"phase":"scan"}}
+{"action":"ScanStep","state":{"kept_len":2,"disp_len":2,"r":5,"phase":"scan"}}
+{"action":"ScanStep","state":{"kept_len":2,"disp_len":3,"r":6,"phase":"scan"}}
+{"action":"ScanStep","state":{"kept_len":2,"disp_len":4,"r":7,"phase":"unwind"}}
+{"action":"UnwindStep","state":{"phase":"bailed","data":[2,2,3,1,1,1,1]}}

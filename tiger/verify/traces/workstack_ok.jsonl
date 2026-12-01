@@ -1,0 +1,7 @@
+{"state":{"stack":[{"start":1,"len":10,"stagnant":0}],"sorted":[],"phase":"draining"}}
+{"action":"PartitionStagnant","state":{"stack":[{"start":1,"len":10,"stagnant":1}],"phase":"draining"}}
+{"action":"PartitionSplit","state":{"stack":[{"start":5,"len":6,"stagnant":0},{"start":1,"len":4,"stagnant":0}],"phase":"draining"}}
+{"action":"PartitionSplit","state":{"stack":[{"start":5,"len":6,"stagnant":0}],"sorted":[1,2,3,4],"phase":"draining"}}
+{"action":"PartitionStagnant","state":{"stack":[{"start":5,"len":6,"stagnant":1}],"phase":"draining"}}
+{"action":"PartitionStagnant","state":{"stack":[{"start":5,"len":6,"stagnant":2}],"phase":"draining"}}
+{"action":"PartitionStagnant","state":{"stack":[],"sorted":[1,2,3,4,5,6,7,8,9,10],"phase":"done"}}

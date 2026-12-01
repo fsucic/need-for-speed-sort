@@ -1,0 +1,8 @@
+# Build & tool caches (rebuild via `cd tiger && zig build -Doptimize=ReleaseFast`)
+tiger/zig-out/
+tiger/.zig-cache/
+tiger/libnfss_tiger*.a
+tiger/nfss_tiger*.o
+__pycache__/
+*.pyc
+.DS_Store

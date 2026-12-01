@@ -1,0 +1,3 @@
+{"state":{"mem_layout":"uninit","tls_ready":false,"active_type":"none","calls":0,"abort_hit":false}}
+{"action":"InitThread","state":{"mem_layout":"tag64","tls_ready":true,"active_type":"none","calls":1,"abort_hit":false}}
+{"action":"BeginSort","params":["u32"],"state":{"mem_layout":"tag64","tls_ready":true,"active_type":"none","calls":2,"abort_hit":true}}
